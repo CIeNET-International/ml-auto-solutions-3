@@ -671,7 +671,7 @@ class GclusterTest(unittest.TestCase):
     return pod
 
   @staticmethod
-  def _jobset(replicas, parallelism):
+  def _jobset(replicas, parallelism, conditions=()):
     return {
         "spec": {
             "replicatedJobs": [{
@@ -679,7 +679,8 @@ class GclusterTest(unittest.TestCase):
                 "replicas": replicas,
                 "template": {"spec": {"parallelism": parallelism}},
             }]
-        }
+        },
+        "status": {"conditions": list(conditions)},
     }
 
   @mock.patch("xlml.utils.gke.get_workload_jobset")
@@ -823,18 +824,72 @@ class GclusterTest(unittest.TestCase):
     mock_get_client.assert_called_once()
     self.assertFalse(started)
 
+  @mock.patch("xlml.utils.gke.print_pod_logs")
+  @mock.patch("xlml.utils.gke.get_workload_jobset")
+  @mock.patch("xlml.utils.gke.get_custom_objects_api_client")
   @mock.patch("xlml.utils.gke.list_workload_pods")
   @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_failed_pod(
-      self, mock_get_client, mock_list_pods
+  def test_wait_for_workload_start_failed_pod_of_restarting_jobset(
+      self,
+      mock_get_client,
+      mock_list_pods,
+      mock_custom_api,
+      mock_get_jobset,
+      mock_print_pod_logs,
   ):
-    """Fails fast with AirflowFailException when a pod is in Failed phase."""
-    mock_pod = mock.MagicMock()
-    mock_pod.metadata.name = "test-workload-0"
-    mock_pod.status.phase = "Failed"
+    """Returns False when a pod failed but its JobSet has not.
+
+    The JobSet recreates its Jobs, e.g. after JAX's distributed initialization
+    timed out on the pods of one slice while the other slice was not scheduled.
+    """
     mock_pod_list = mock.MagicMock()
-    mock_pod_list.items = [mock_pod]
+    mock_pod_list.items = [
+        self._start_pod("test-workload-main-job-0-0", phase="Failed"),
+        self._start_pod("test-workload-main-job-1-0"),
+    ]
     mock_list_pods.return_value = mock_pod_list
+    mock_get_jobset.return_value = self._jobset(
+        replicas=2,
+        parallelism=1,
+        conditions=[{"type": "Failed", "status": "False"}],
+    )
+
+    started = gke.wait_for_workload_start.function(
+        workload_id="test-workload",
+        project_id="test-project",
+        region="us-central1",
+        cluster_name="test-cluster",
+        use_pathways=False,
+        workload_kind=gke.WorkloadKind.JOBSET,
+    )
+    mock_get_client.assert_called_once()
+    mock_custom_api.assert_called_once()
+    mock_print_pod_logs.assert_not_called()
+    self.assertFalse(started)
+
+  @mock.patch("xlml.utils.gke.print_pod_logs")
+  @mock.patch("xlml.utils.gke.get_workload_jobset")
+  @mock.patch("xlml.utils.gke.get_custom_objects_api_client")
+  @mock.patch("xlml.utils.gke.list_workload_pods")
+  @mock.patch("xlml.utils.gke.get_core_api_client")
+  def test_wait_for_workload_start_failed_jobset(
+      self,
+      mock_get_client,
+      mock_list_pods,
+      mock_custom_api,
+      mock_get_jobset,
+      mock_print_pod_logs,
+  ):
+    """Fails with AirflowFailException once the JobSet has failed."""
+    failed_pod = self._start_pod("test-workload-main-job-0-0", phase="Failed")
+    mock_pod_list = mock.MagicMock()
+    mock_pod_list.items = [failed_pod]
+    mock_list_pods.return_value = mock_pod_list
+    mock_get_jobset.return_value = self._jobset(
+        replicas=1,
+        parallelism=1,
+        conditions=[{"type": "Failed", "status": "True"}],
+    )
 
     with self.assertRaises(AirflowFailException):
       gke.wait_for_workload_start.function(
@@ -846,6 +901,42 @@ class GclusterTest(unittest.TestCase):
           workload_kind=gke.WorkloadKind.JOBSET,
       )
     mock_get_client.assert_called_once()
+    mock_custom_api.assert_called_once()
+    mock_print_pod_logs.assert_called_once_with(
+        mock_get_client.return_value, failed_pod
+    )
+
+  @mock.patch("xlml.utils.gke.print_pod_logs")
+  @mock.patch("xlml.utils.gke.get_workload_jobset")
+  @mock.patch("xlml.utils.gke.list_workload_pods")
+  @mock.patch("xlml.utils.gke.get_core_api_client")
+  def test_wait_for_workload_start_failed_pod_of_job(
+      self,
+      mock_get_client,
+      mock_list_pods,
+      mock_get_jobset,
+      mock_print_pod_logs,
+  ):
+    """Fails fast with AirflowFailException when a pod of a Job failed."""
+    failed_pod = self._start_pod("test-workload-0", phase="Failed")
+    mock_pod_list = mock.MagicMock()
+    mock_pod_list.items = [failed_pod]
+    mock_list_pods.return_value = mock_pod_list
+
+    with self.assertRaises(AirflowFailException):
+      gke.wait_for_workload_start.function(
+          workload_id="test-workload",
+          project_id="test-project",
+          region="us-central1",
+          cluster_name="test-cluster",
+          use_pathways=False,
+          workload_kind=gke.WorkloadKind.JOB,
+      )
+    mock_get_client.assert_called_once()
+    mock_get_jobset.assert_not_called()
+    mock_print_pod_logs.assert_called_once_with(
+        mock_get_client.return_value, failed_pod
+    )
 
   @mock.patch("xlml.utils.gke.list_workload_pods")
   @mock.patch("xlml.utils.gke.get_core_api_client")

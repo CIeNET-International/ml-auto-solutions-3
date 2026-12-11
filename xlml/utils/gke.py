@@ -203,6 +203,19 @@ def expected_jobset_pod_count(
   )
 
 
+def jobset_has_failed(jobset: Dict[str, Any]) -> bool:
+  """Returns whether the JobSet has failed for good.
+
+  When one of its Jobs fails, a JobSet recreates all of its Jobs while restarts
+  remain under the `maxRestarts` of its failure policy, and gets the Failed
+  condition otherwise.
+  """
+  return any(
+      c.get("type") == "Failed" and c.get("status", "True") != "False"
+      for c in jobset.get("status", {}).get("conditions", [])
+  )
+
+
 def print_container_logs(
     core_api: kubernetes.client.CoreV1Api,
     namespace: str,
@@ -382,7 +395,8 @@ def wait_for_workload_start(
   """Wait for workload to start running.
 
   For a JobSet, all of its pods (replicas x parallelism) must be running or have
-  succeeded, not only the pods listed at the time.
+  succeeded, not only the pods listed at the time. Its Failed pods fail the task
+  only once the JobSet has failed, as until then it recreates them.
   """
   core_api = get_core_api_client(project_id, region, cluster_name)
   pods = list_workload_pods(
@@ -404,7 +418,28 @@ def wait_for_workload_start(
     for pod in not_started:
       logging.info(f"Pod {pod.metadata.name} is in phase {pod.status.phase}")
     return False
+
+  jobset = None
+  if workload_kind == WorkloadKind.JOBSET:
+    jobset = get_workload_jobset(
+        get_custom_objects_api_client(project_id, region, cluster_name),
+        workload_id,
+        namespace=namespace,
+    )
+    if not jobset:
+      return False
+
   if states.failed:
+    # A JobSet recreates its Jobs when one fails, e.g. as JAX's distributed
+    # initialization timed out because a slice could not be scheduled, until it
+    # runs out of restarts and fails.
+    if jobset and not jobset_has_failed(jobset):
+      logging.info(
+          f"{len(states.failed)} pod(s) of workload {workload_id} failed, but"
+          " the JobSet has not; waiting for it to restart (restarts so far:"
+          f" {jobset.get('status', {}).get('restarts', 0)})."
+      )
+      return False
     for pod in states.failed:
       print_pod_logs(core_api, pod)
     url = LOGGING_URL_FORMAT.format(
@@ -419,17 +454,10 @@ def wait_for_workload_start(
         f" Failed. Link to logs: {url}"
     )
 
-  if workload_kind == WorkloadKind.JOBSET:
+  if jobset:
     # The listed pods can be only part of the workload: the pods of a Job being
     # deleted are not listed, and a Job being (re)created may not have created
     # all of its pods yet, e.g. while the JobSet restarts.
-    jobset = get_workload_jobset(
-        get_custom_objects_api_client(project_id, region, cluster_name),
-        workload_id,
-        namespace=namespace,
-    )
-    if not jobset:
-      return False
     expected = expected_jobset_pod_count(jobset, use_pathways)
     # A pod being deleted is left over from a previous attempt.
     started = [
