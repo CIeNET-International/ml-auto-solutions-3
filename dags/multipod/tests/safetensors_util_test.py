@@ -20,10 +20,13 @@ import io
 import json
 import os
 import pathlib
+import shlex
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -970,6 +973,236 @@ class SafetensorsUtilTest(unittest.TestCase):
       )
       self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
+  def test_find_network_hang_reads_only_recent_libtpu_logs(self):
+    report = (
+        "E1209 07:21:18.823613    1277 megascale_error_aggregator.cc:1117] "
+        "Megascale detects a hang that is likely caused by a networking "
+        "issue. Please examine the underlying networking stack for the "
+        "following hosts."
+    )
+    hosts = (
+        "E1209 07:21:18.823637    1277 megascale_error_aggregator.cc:1120]   "
+        "The hosts are: slice0-task0:gke-tpu-a, slice1-task0:gke-tpu-b"
+    )
+    since = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      log_dir = pathlib.Path(tmp_dir) / "tpu_logs"
+      log_dir.mkdir()
+
+      def _write(name, lines, mtime):
+        path = log_dir / name
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+        return str(path)
+
+      # The directory is on the node: a report of an earlier job is not read
+      _write("tpu_driver.old.log.INFO.1", [report, hosts], since - 60)
+      quiet = _write("tpu_driver.new.log.INFO.2", ["I1209 ok"], since + 5)
+      self.assertEqual(
+          safetensors_util.recent_files(str(log_dir), since), [quiet]
+      )
+      self.assertIsNone(safetensors_util.find_network_hang([quiet]))
+
+      # A report of this job is found with the line that names the hosts.
+      # Newest file first; a symlink (`tpu_driver.ERROR`) is not read twice.
+      hung = _write(
+          "tpu_driver.new.log.ERROR.2",
+          ["E1209 other", report, hosts],
+          since + 9,
+      )
+      (log_dir / "tpu_driver.ERROR").symlink_to(hung)
+      paths = safetensors_util.recent_files(str(log_dir), since)
+      self.assertEqual(paths, [hung, quiet])
+      self.assertEqual(
+          safetensors_util.find_network_hang(paths), (hung, [report, hosts])
+      )
+      # The report alone is enough; a missing directory has no files
+      alone = _write("alone.log", [report] + ["I1209 x"] * 9, since + 1)
+      self.assertEqual(
+          safetensors_util.find_network_hang([alone]), (alone, [report])
+      )
+      self.assertEqual(
+          safetensors_util.recent_files(str(log_dir / "missing"), since), []
+      )
+      os.remove(alone)
+
+      def _cli(*args):
+        stdout = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+          safetensors_util.main(["find_network_hang", *args])
+        return ctx.exception.code, stdout.getvalue()
+
+      # Exit 0 with the evidence when the report is there
+      code, out = _cli(
+          f"--since={since}", f"--tpu_log_dir={log_dir}", "--exit_code=134"
+      )
+      self.assertEqual(code, 0)
+      self.assertIn("Exit code 134: libtpu reports a network hang in", out)
+      self.assertIn("The hosts are: slice0-task0:gke-tpu-a", out)
+      self.assertIn("Exiting with 75, so the JobSet restarts the job.", out)
+      # Exit 1, keeping the exit code, when it is not; also when there is no
+      # libtpu log at all
+      os.remove(hung)
+      code, out = _cli(
+          f"--since={since}", f"--tpu_log_dir={log_dir}", "--exit_code=134"
+      )
+      self.assertEqual(code, 1)
+      self.assertIn(
+          "Exit code 134: no network-hang report in the 1 libtpu log file(s)",
+          out,
+      )
+      self.assertIn("keeping exit code 134.", out)
+      code, out = _cli(f"--since={since}", f"--tpu_log_dir={log_dir}/none")
+      self.assertEqual(code, 1)
+      self.assertIn("no libtpu log file was written under", out)
+
+  def test_network_hang_retry_cmd_exit_codes_on_pod0_and_workers(self):
+    report = (
+        "E1209 megascale_error_aggregator.cc:1117] Megascale detects a hang "
+        "that is likely caused by a networking issue."
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      tmp = pathlib.Path(tmp_dir)
+      bin_dir = tmp / "bin"
+      bin_dir.mkdir()
+      # The pods run the image's `python3`; here it is the test's Python
+      python3 = bin_dir / "python3"
+      python3.write_text(
+          f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n',
+          encoding="utf-8",
+      )
+      python3.chmod(0o755)
+      tpu_log_dir = tmp / "tpu_logs"
+      tpu_log_dir.mkdir()
+      local_log = tmp / "safetensors_dynamic.log"
+      orphan_pid = tmp / "orphan.pid"
+      train = tmp / "train.sh"
+      # Stands in for the training: may write the libtpu report, may leave a
+      # subprocess that holds its output open, and exits with $FAKE_RC
+      train.write_text(
+          "echo train-output\n"
+          'if [[ -n "$FAKE_REPORT" ]]; then '
+          'echo "$FAKE_REPORT" > "$TPU_LOG_DIR/tpu_driver.log.INFO.7"; fi\n'
+          'if [[ -n "$FAKE_ORPHAN" ]]; then '
+          'sleep 60 & echo $! > "$FAKE_ORPHAN"; fi\n'
+          'exit "$FAKE_RC"\n',
+          encoding="utf-8",
+      )
+      cmd = safetensors_util.network_hang_retry_cmd(
+          f"bash {train}",
+          str(local_log),
+          remote_util_path=safetensors_util.__file__,
+          worker_wait_sec=1,
+      )
+      base_env = {
+          **{
+              k: v
+              for k, v in os.environ.items()
+              if k not in ("MEGASCALE_SLICE_ID", "JOB_INDEX", "TPU_WORKER_ID")
+          },
+          "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+          "JOB_COMPLETION_INDEX": "0",
+          "TPU_LOG_DIR": str(tpu_log_dir),
+      }
+
+      def _run(slice_id, rc, report_text="", stale=False, orphan=False):
+        for path in tpu_log_dir.iterdir():
+          path.unlink()
+        if stale:
+          # Written by a job that ran on the node before this one
+          old = tpu_log_dir / "tpu_driver.log.INFO.1"
+          old.write_text(report + "\n", encoding="utf-8")
+          os.utime(old, (time.time() - 3600, time.time() - 3600))
+        local_log.write_text("earlier step\n", encoding="utf-8")
+        env = {
+            **base_env,
+            "MEGASCALE_SLICE_ID": str(slice_id),
+            "FAKE_RC": str(rc),
+            "FAKE_REPORT": report_text,
+            "FAKE_ORPHAN": str(orphan_pid) if orphan else "",
+        }
+        start = time.monotonic()
+        proc = subprocess.run(
+            ["bash", "-c", f"set -xue\n{cmd}\necho after-train"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=50,
+            check=False,
+        )
+        return proc, time.monotonic() - start
+
+      # Pod 0 passes: output is in the log and in the job output, and the
+      # next step runs
+      proc, _ = _run(0, 0)
+      self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+      self.assertIn("train-output", proc.stdout)
+      self.assertIn("after-train", proc.stdout)
+      log_text = local_log.read_text(encoding="utf-8")
+      self.assertTrue(log_text.startswith("earlier step\n"))
+      self.assertIn("train-output", log_text)
+
+      # Pod 0 fails and libtpu reports a network hang: exit 75
+      proc, _ = _run(0, 134, report_text=report)
+      self.assertEqual(proc.returncode, 75, msg=proc.stderr)
+      self.assertIn("Exit code 134: libtpu reports a network hang", proc.stdout)
+      self.assertNotIn("after-train", proc.stdout)
+      self.assertIn(
+          "[NetworkHangRetry] Exiting with 75", local_log.read_text("utf-8")
+      )
+
+      # Any other failure, or a report of an earlier job, keeps the exit code
+      for kwargs in ({}, {"stale": True}):
+        with self.subTest(**kwargs):
+          proc, _ = _run(0, 134, **kwargs)
+          self.assertEqual(proc.returncode, 134, msg=proc.stderr)
+          self.assertIn("keeping exit code 134.", proc.stdout)
+
+      # A kill from outside keeps its code without a check, even with a report
+      proc, _ = _run(0, 137, report_text=report)
+      self.assertEqual(proc.returncode, 137, msg=proc.stderr)
+      self.assertNotIn("[NetworkHangRetry]", proc.stdout)
+
+      # Pod 0 ends when the training ends, although a subprocess of the
+      # training still holds the output open for 60 s
+      try:
+        proc, elapsed = _run(0, 134, report_text=report, orphan=True)
+        self.assertEqual(proc.returncode, 75, msg=proc.stderr)
+        self.assertLess(elapsed, 30)
+      finally:
+        if orphan_pid.exists():
+          with contextlib.suppress(ProcessLookupError, ValueError):
+            os.kill(int(orphan_pid.read_text()), signal.SIGTERM)
+
+      # The other pods never exit 75: after a failure they wait for pod 0,
+      # then keep the exit code; a kill or a pass ends them at once
+      proc, elapsed = _run(1, 134, report_text=report)
+      self.assertEqual(proc.returncode, 134, msg=proc.stderr)
+      self.assertIn(
+          "Exit code 134; waiting up to 1 s for pod 0 to end the job.",
+          proc.stdout,
+      )
+      self.assertGreaterEqual(elapsed, 1)
+      for rc in (143, 0):
+        with self.subTest(worker_rc=rc):
+          proc, _ = _run(1, rc)
+          self.assertEqual(proc.returncode, rc, msg=proc.stderr)
+          self.assertNotIn("waiting up to", proc.stdout)
+          self.assertEqual("after-train" in proc.stdout, rc == 0)
+
+  def test_only_safetensors_dyn_checks_for_a_network_hang(self):
+    for dag_task in safetensors_dag.dag.tasks:
+      if dag_task.task_id.endswith(".launch_workload.run_workload"):
+        run_cmds = str(dag_task.op_kwargs["run_cmds"])
+        self.assertEqual(
+            "find_network_hang" in run_cmds,
+            ".safetensors-dyn-" in dag_task.task_id,
+            msg=dag_task.task_id,
+        )
+
   def test_workload_provision_timeout_for_every_job(self):
     self.assertEqual(
         safetensors_dag.WORKLOAD_PROVISION_TIMEOUT, datetime.timedelta(hours=4)
@@ -1006,11 +1239,14 @@ class SafetensorsUtilTest(unittest.TestCase):
             kwargs["workload_provision_timeout"], datetime.timedelta(hours=4)
         )
         # Only `safetensors-dyn` is safe to restart, and only after a kill
-        # from outside (137 = SIGKILL, 143 = SIGTERM)
+        # from outside (137 = SIGKILL, 143 = SIGTERM) or a cross-slice network
+        # hang that pod 0 found (75). Kubernetes rejects the job unless the
+        # codes are in increasing order.
         is_dyn = test_name == "safetensors-dyn"
         self.assertEqual(kwargs.get("max_restart", 0), 3 if is_dyn else 0)
         self.assertEqual(
-            kwargs.get("restart_on_exit_codes"), [137, 143] if is_dyn else None
+            kwargs.get("restart_on_exit_codes"),
+            [75, 137, 143] if is_dyn else None,
         )
     # The timeout reaches the task that waits for the workload to start
     start_tasks = [

@@ -36,6 +36,11 @@ read the weights from that cache only, so a restarted TPU job never repeats
 the download. In `compare` mode `to-mt` starts after `safetensors-dyn`, so the
 two paths do not read GCS at the same time and their stage timings are
 comparable.
+
+`safetensors-dyn` restarts after a kill from outside (e.g. preemption) and
+after a cross-slice network hang, which pod 0 identifies from the libtpu log
+(`safetensors_util.network_hang_retry_cmd`). Any other failure fails the job
+at once.
 """
 
 import dataclasses
@@ -417,7 +422,7 @@ def create_safetensors_comparison_task_group(
         ),
         dyn_clear_output_cmd,
         safetensors_util.pod0_tee_cmd(dyn_verify_cache_cmd, dyn_local_log),
-        safetensors_util.pod0_tee_cmd(
+        safetensors_util.network_hang_retry_cmd(
             f"{dyn_program} "
             f"{dyn_train_flags} "
             f"base_output_directory={train_dyn_dir} "
@@ -437,7 +442,11 @@ def create_safetensors_comparison_task_group(
         workload_provision_timeout=WORKLOAD_PROVISION_TIMEOUT,
         run_model_cmds=safetensors_dynamic_cmds,
         max_restart=3,
-        restart_on_exit_codes=[137, 143],
+        # 137, 143: killed from outside (SIGKILL, SIGTERM), e.g. preemption.
+        # Kubernetes rejects the job unless the codes are in increasing order.
+        restart_on_exit_codes=sorted(
+            [137, 143, safetensors_util.NETWORK_HANG_EXIT_CODE]
+        ),
         secret_env=SECRET_ENV,
         docker_image="{{ params.docker_image }}",
         cluster=cluster,

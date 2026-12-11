@@ -16,10 +16,10 @@
 
 This module serves two roles without embedding multiline script strings:
 1. Airflow DAG command builders (`pod0_barrier_cmd`, `pod0_upload_log_trap_cmd`,
-   `pod0_tee_cmd`, `build_prestage_cmd`, `build_stage_summary_cmd`,
-   `build_compare_cmd`) imported by `maxtext_e2e_tpu_safetensors_dynamic.py`,
-   which stages this standalone Python file onto remote TPU pods
-   (`stage_remote_util_cmd`).
+   `pod0_tee_cmd`, `network_hang_retry_cmd`, `build_prestage_cmd`,
+   `build_stage_summary_cmd`, `build_compare_cmd`) imported by
+   `maxtext_e2e_tpu_safetensors_dynamic.py`, which stages this standalone
+   Python file onto remote TPU pods (`stage_remote_util_cmd`).
 2. Remote TPU pod CLI (`/tmp/safetensors_util.py`) supporting subcommands:
    - `prestage`: Atomically caches Hugging Face `*.safetensors` shards into a
      shared GCS directory using a generation-matched GCS lock, recording
@@ -32,6 +32,8 @@ This module serves two roles without embedding multiline script strings:
      against the reference `to_maxtext` workflow.
    - `load`: Loads the weights with `safetensors_dynamic` and stops, for
      models whose training state does not fit on the slice.
+   - `find_network_hang`: Checks the libtpu logs of a failed job for the
+     Megascale report of a cross-slice network hang.
 """
 
 import argparse
@@ -110,6 +112,13 @@ POD0_CONDITION = (
     '"${TPU_WORKER_ID:-${JOB_COMPLETION_INDEX:-0}}" == "0" ]]'
 )
 REMOTE_UTIL_PATH = "/tmp/safetensors_util.py"
+# Exit code of a job that pod 0 found stopped by a cross-slice network hang
+# (`EX_TEMPFAIL` in sysexits.h). No other part of the job exits with it.
+NETWORK_HANG_EXIT_CODE = 75
+# libtpu writes its own log here. The job log does not have these lines.
+DEFAULT_TPU_LOG_DIR = "/tmp/tpu_logs"
+# After a failure, the other pods wait this long for pod 0 to end the job.
+_NETWORK_HANG_WORKER_WAIT_SEC = 600
 # The other pods wait up to 2 hours for the marker of pod 0.
 _BARRIER_POLL_ATTEMPTS = 720
 _BARRIER_POLL_INTERVAL_SEC = 10
@@ -217,6 +226,68 @@ def pod0_tee_cmd(cmd: str, local_log: str) -> str:
       "else "
       f"{cmd}; "
       "fi"
+  )
+
+
+def network_hang_retry_cmd(
+    cmd: str,
+    local_log: str,
+    remote_util_path: str = REMOTE_UTIL_PATH,
+    worker_wait_sec: int = _NETWORK_HANG_WORKER_WAIT_SEC,
+) -> str:
+  """Runs `cmd` like `pod0_tee_cmd`; a cross-slice network hang exits 75.
+
+  When the hosts of two slices cannot reach each other, the first cross-slice
+  transfer hangs and the job fails with exit code 134 (abort), as it does for
+  many other faults. Only pod 0, which runs the Megascale coordinator, can tell
+  this case apart: its libtpu log (not the job log) then reports "a hang that
+  is likely caused by a networking issue". When `cmd` fails:
+
+  - Pod 0 exits with `NETWORK_HANG_EXIT_CODE` if a libtpu log written since
+    `cmd` started has that report, else with the exit code of `cmd`. Pod 0
+    writes the output of `cmd` to `local_log` and follows that file, instead
+    of a pipe to `tee`, so it ends when `cmd` ends even if a subprocess of
+    `cmd` still holds the output open.
+  - The other pods only see that pod 0 went away. They wait up to
+    `worker_wait_sec` for pod 0 to end the job, then exit with the exit code
+    of `cmd`. The JobSet acts on the first pod that fails, so the exit code of
+    pod 0 decides whether the job restarts.
+
+  A kill from outside (137 = SIGKILL, 143 = SIGTERM, e.g. on preemption) keeps
+  its exit code on every pod and ends the pod at once, as before.
+  """
+  log = shlex.quote(local_log)
+  # A failure that was not a kill from outside
+  is_fault = "[[ $_nh_rc -ne 0 && $_nh_rc -ne 137 && $_nh_rc -ne 143 ]]"
+  find_hang = (
+      f"python3 {shlex.quote(remote_util_path)} find_network_hang "
+      "--since=$_nh_since --exit_code=$_nh_rc "
+      f'--tpu_log_dir="${{TPU_LOG_DIR:-{DEFAULT_TPU_LOG_DIR}}}"'
+  )
+  return (
+      f"if {POD0_CONDITION}; then "
+      "set -o pipefail; "
+      f": >> {log}; "
+      "_nh_since=$(date +%s); "
+      f"_nh_offset=$(stat -c %s {log}); "
+      f"({cmd}) >> {log} 2>&1 & "
+      "_nh_pid=$!; "
+      f"tail -c +$((_nh_offset + 1)) -f --pid=$_nh_pid {log} & "
+      "_nh_tail=$!; "
+      "if wait $_nh_pid; then _nh_rc=0; else _nh_rc=$?; fi; "
+      "wait $_nh_tail || true; "
+      f"if {is_fault} && {find_hang} 2>&1 | tee -a {log}; then "
+      f"exit {NETWORK_HANG_EXIT_CODE}; "
+      "fi; "
+      "else "
+      f"if ({cmd}); then _nh_rc=0; else _nh_rc=$?; fi; "
+      f"if {is_fault}; then "
+      f'echo "[NetworkHangRetry] Exit code $_nh_rc; waiting up to '
+      f'{worker_wait_sec} s for pod 0 to end the job."; '
+      f"sleep {worker_wait_sec}; "
+      "fi; "
+      "fi; "
+      "if [[ $_nh_rc -ne 0 ]]; then exit $_nh_rc; fi"
   )
 
 
@@ -1357,6 +1428,109 @@ def run_load(model_rest: list[str]) -> int:
   return num_leaves
 
 
+# ==============================================================================
+# Subcommand 4: `find_network_hang` (libtpu logs -> retryable network hang)
+# ==============================================================================
+
+# The Megascale coordinator (slice 0, host 0) logs this when a cross-slice
+# transfer hangs because the hosts cannot reach each other.
+_RE_NETWORK_HANG = re.compile(
+    r"Megascale detects a hang that is likely caused by a networking issue"
+)
+# The line after the report names the hosts of the hung transfer.
+_RE_HANG_HOSTS = re.compile(r"The hosts are: ")
+_HANG_HOSTS_MAX_LINES_AFTER = 5
+
+
+def recent_files(log_dir: str, since: float) -> list[str]:
+  """Lists the files under `log_dir` written at or after `since`, newest first.
+
+  The libtpu log directory is on the node, so it keeps the logs of the jobs
+  that ran there before; their files were last written before `since`.
+  Symlinks are skipped: they point to files that are listed anyway.
+  """
+  found = []
+  for root, _, names in os.walk(log_dir):
+    for name in names:
+      path = os.path.join(root, name)
+      try:
+        if os.path.islink(path):
+          continue
+        mtime = os.path.getmtime(path)
+      except OSError:
+        continue
+      if mtime >= since:
+        found.append((mtime, path))
+  return [path for _, path in sorted(found, reverse=True)]
+
+
+def find_network_hang(paths: list[str]) -> tuple[str, list[str]] | None:
+  """Returns the first log in `paths` that reports a network hang.
+
+  Returns:
+    `(path, lines)`, where `lines` are the report and the line that names the
+    hosts, or None when no log has the report.
+  """
+  for path in paths:
+    report = hosts = None
+    lines_after = 0
+    try:
+      with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+          if report is None:
+            if _RE_NETWORK_HANG.search(line):
+              report = line.strip()
+            continue
+          if _RE_HANG_HOSTS.search(line):
+            hosts = line.strip()
+            break
+          lines_after += 1
+          if lines_after >= _HANG_HOSTS_MAX_LINES_AFTER:
+            break
+    except OSError:
+      continue
+    if report is not None:
+      return path, [report] + ([hosts] if hosts else [])
+  return None
+
+
+def run_find_network_hang(args: argparse.Namespace) -> bool:
+  """Prints whether the libtpu logs report a network hang; True if they do."""
+  since = datetime.datetime.fromtimestamp(
+      args.since, datetime.timezone.utc
+  ).strftime("%Y-%m-%dT%H:%M:%SZ")
+  prefix = "[NetworkHangRetry]"
+  exit_code = f"Exit code {args.exit_code}: " if args.exit_code else ""
+  paths = recent_files(args.tpu_log_dir, args.since)
+  found = find_network_hang(paths)
+  if found:
+    path, lines = found
+    print(f"{prefix} {exit_code}libtpu reports a network hang in {path}:")
+    for line in lines:
+      print(f"{prefix}   {line}")
+    print(
+        f"{prefix} Exiting with {NETWORK_HANG_EXIT_CODE}, so the JobSet "
+        "restarts the job.",
+        flush=True,
+    )
+    return True
+  keep = f"; keeping exit code {args.exit_code}." if args.exit_code else "."
+  if paths:
+    print(
+        f"{prefix} {exit_code}no network-hang report in the {len(paths)} "
+        f"libtpu log file(s) written under {args.tpu_log_dir} since "
+        f"{since}{keep}",
+        flush=True,
+    )
+  else:
+    print(
+        f"{prefix} {exit_code}no libtpu log file was written under "
+        f"{args.tpu_log_dir} since {since}{keep}",
+        flush=True,
+    )
+  return False
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
   """Constructs the CLI argument parser for remote TPU pod subcommands."""
   parser = argparse.ArgumentParser(
@@ -1413,6 +1587,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
       help="Load the weights with safetensors_dynamic; no training step.",
   )
 
+  hang_parser = subparsers.add_parser(
+      "find_network_hang",
+      help=(
+          "Exit 0 if a libtpu log written since --since reports a cross-slice"
+          " network hang, else 1."
+      ),
+  )
+  hang_parser.add_argument("--since", type=float, required=True)
+  hang_parser.add_argument("--tpu_log_dir", default=DEFAULT_TPU_LOG_DIR)
+  hang_parser.add_argument("--exit_code", type=int, default=0)
+
   return parser
 
 
@@ -1435,6 +1620,12 @@ def main(argv: list[str] | None = None) -> None:
     run_compare(args, extra_args)
   elif args.subcommand == "load":
     run_load(extra_args)
+  elif args.subcommand == "find_network_hang":
+    if extra_args:
+      parser.error(
+          f"Unrecognized arguments for find_network_hang: {extra_args}"
+      )
+    sys.exit(0 if run_find_network_hang(args) else 1)
 
 
 if __name__ == "__main__" and len(sys.argv) > 1:
