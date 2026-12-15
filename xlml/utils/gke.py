@@ -77,26 +77,6 @@ def get_core_api_client(
   return core_api
 
 
-def get_batch_api_client(
-    project_id: str, region: str, cluster_name: str
-) -> kubernetes.client.BatchV1Api:
-  """Create a batch API client for the given cluster."""
-  client = get_authenticated_client(project_id, region, cluster_name)
-  batch_api = kubernetes.client.BatchV1Api(client)
-  logging.info(
-      "Successfully initialized k8s batch API client from cluster response."
-  )
-  return batch_api
-
-
-def get_custom_objects_api_client(
-    project_id: str, region: str, cluster_name: str
-) -> kubernetes.client.CustomObjectsApi:
-  """Create a custom objects API client for the given cluster."""
-  client = get_authenticated_client(project_id, region, cluster_name)
-  return kubernetes.client.CustomObjectsApi(client)
-
-
 def list_workload_pods(
     core_api: kubernetes.client.CoreV1Api,
     workload_id: str,
@@ -192,9 +172,7 @@ class WorkloadStatus:
 
 
 def get_workload_status(
-    project_id: str,
-    region: str,
-    cluster_name: str,
+    api_client: kubernetes.client.ApiClient,
     workload_id: str,
     use_pathways: bool,
     workload_kind: WorkloadKind,
@@ -202,19 +180,21 @@ def get_workload_status(
 ) -> Optional[WorkloadStatus]:
   """Returns the status of the workload's JobSet or Job, or None if not found.
 
-  A JobSet has started once all of its Jobs are ready or have succeeded, and
-  has finished once it has the Completed condition or all of its Jobs have
-  succeeded. With `use_pathways`, only the Pathways head counts, as its workers
-  keep serving it until the JobSet ends. A Job has started once all the pods it
-  runs at a time are ready or have succeeded, and has finished once it has the
-  Complete condition. Either has failed once it has the Failed condition, e.g.
-  after running out of restarts (JobSet) or retries (Job); until then, it
-  recreates its failed Jobs or pods.
+  - JobSet: started once all of its Jobs are ready or have succeeded, finished
+    once it has the Completed condition or all of its Jobs have succeeded. With
+    `use_pathways`, only the Pathways head counts, as its workers keep serving
+    it until the JobSet ends.
+  - Job: started once all the pods it runs at a time are ready or have
+    succeeded, finished once it has the Complete condition.
+
+  Either has failed once it has the Failed condition, e.g. after running out of
+  restarts (JobSet) or retries (Job); until then, it recreates its failed Jobs
+  or pods.
   """
   match workload_kind:
     case WorkloadKind.JOBSET:
       jobset = get_workload_jobset(
-          get_custom_objects_api_client(project_id, region, cluster_name),
+          kubernetes.client.CustomObjectsApi(api_client),
           workload_id,
           namespace=namespace,
       )
@@ -245,15 +225,15 @@ def get_workload_status(
           f"JobSet {workload_id}: {ready} of {expected} Job(s) ready,"
           f" {succeeded} succeeded, {status.get('restarts', 0)} restart(s)."
       )
+      all_succeeded = expected > 0 and succeeded >= expected
       return WorkloadStatus(
           started=expected > 0 and ready + succeeded >= expected,
-          finished="Completed" in conditions
-          or (expected > 0 and succeeded >= expected),
+          finished="Completed" in conditions or all_succeeded,
           failed="Failed" in conditions,
       )
     case WorkloadKind.JOB:
       jobs = get_workload_jobs(
-          get_batch_api_client(project_id, region, cluster_name),
+          kubernetes.client.BatchV1Api(api_client),
           workload_id,
           use_pathways=use_pathways,
           workload_kind=workload_kind,
@@ -264,7 +244,8 @@ def get_workload_status(
       spec, status = jobs[0].spec, jobs[0].status
       # A Job runs `parallelism` pods at a time, but no more than `completions`.
       expected = min(spec.parallelism, spec.completions or spec.parallelism)
-      ready, succeeded = status.ready or 0, status.succeeded or 0
+      ready = status.ready or 0
+      succeeded = status.succeeded or 0
       conditions = {
           c.type for c in status.conditions or [] if c.status == "True"
       }
@@ -452,9 +433,7 @@ def wait_for_workload_start(
   )
   log_workload_pod_statuses(workload_id, pods)
   status = get_workload_status(
-      project_id,
-      region,
-      cluster_name,
+      core_api.api_client,
       workload_id,
       use_pathways=use_pathways,
       workload_kind=workload_kind,
@@ -522,9 +501,7 @@ def wait_for_workload_completion(
       workload_id=workload_id,
   )
   status = get_workload_status(
-      project_id,
-      region,
-      cluster_name,
+      core_api.api_client,
       workload_id,
       use_pathways=use_pathways,
       workload_kind=workload_kind,
