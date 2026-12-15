@@ -77,79 +77,13 @@ def get_core_api_client(
   return core_api
 
 
-def list_workload_pods(
-    core_api: kubernetes.client.CoreV1Api,
-    workload_id: str,
-    use_pathways: bool,
-    workload_kind: WorkloadKind,
-    namespace: str = "default",
-) -> kubernetes.client.V1PodList:
-  """List pods belonging to the active Job(s) for the given workload."""
-  logging.info(
-      f"Getting pods for workload_id: {workload_id} in namespace: {namespace}"
-  )
-  batch_api = kubernetes.client.BatchV1Api(core_api.api_client)
-  jobs = list_workload_jobs(
-      batch_api,
-      workload_id,
-      use_pathways=use_pathways,
-      workload_kind=workload_kind,
-      namespace=namespace,
-  )
-  return list_job_pods(core_api, jobs, namespace=namespace)
+@dataclasses.dataclass
+class WorkloadStatus:
+  """Whether a workload has started, finished or failed, per one part of it."""
 
-
-def list_job_pods(
-    core_api: kubernetes.client.CoreV1Api,
-    jobs: list[kubernetes.client.V1Job],
-    namespace: str = "default",
-) -> kubernetes.client.V1PodList:
-  """Lists the pods of the given Jobs."""
-  if not jobs:
-    return kubernetes.client.V1PodList(items=[])
-
-  job_names = ",".join(job.metadata.name for job in jobs)
-  return core_api.list_namespaced_pod(
-      namespace=namespace,
-      label_selector=f"job-name in ({job_names})",
-  )
-
-
-def list_workload_jobs(
-    batch_api: kubernetes.client.BatchV1Api,
-    workload_id: str,
-    use_pathways: bool,
-    workload_kind: WorkloadKind,
-    namespace: str = "default",
-) -> list[kubernetes.client.V1Job]:
-  """List the active Kubernetes Job objects for a given workload."""
-  logging.info(
-      f"Listing jobs for workload_id: {workload_id} in namespace: {namespace}"
-  )
-  try:
-    match workload_kind:
-      case WorkloadKind.JOB:
-        job = batch_api.read_namespaced_job(
-            name=workload_id, namespace=namespace
-        )
-        jobs = [job]
-      case WorkloadKind.JOBSET:
-        label_selector = f"jobset.sigs.k8s.io/jobset-name={workload_id}"
-        if use_pathways:
-          label_selector += (
-              ",jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
-          )
-        jobs = batch_api.list_namespaced_job(
-            label_selector=label_selector,
-            namespace=namespace,
-        ).items
-      case _:
-        raise ValueError(f"Unsupported workload_kind: {workload_kind}")
-  except kubernetes.client.exceptions.ApiException as e:
-    logging.info(f"Could not get Kubernetes Job for {workload_id}: {e}")
-    return []
-
-  return [job for job in jobs if not job.metadata.deletion_timestamp]
+  started: bool
+  finished: bool
+  failed: bool
 
 
 def get_workload_jobset(
@@ -169,39 +103,6 @@ def get_workload_jobset(
   except kubernetes.client.exceptions.ApiException as e:
     logging.info(f"Could not read JobSet {workload_id}: {e}")
     return None
-
-
-def list_jobset_jobs(
-    batch_api: kubernetes.client.BatchV1Api,
-    jobset: Dict[str, Any],
-    use_pathways: bool,
-) -> list[kubernetes.client.V1Job]:
-  """Returns the Jobs of the JobSet that are not being deleted.
-
-  They are selected by the UID of the JobSet, which its controller labels them
-  with, and with `use_pathways`, only those of the Pathways head are returned.
-  """
-  metadata = jobset["metadata"]
-  label_selector = f"jobset.sigs.k8s.io/jobset-uid={metadata['uid']}"
-  if use_pathways:
-    label_selector += ",jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
-  try:
-    jobs = batch_api.list_namespaced_job(
-        namespace=metadata["namespace"], label_selector=label_selector
-    ).items
-  except kubernetes.client.exceptions.ApiException as e:
-    logging.info(f"Could not list the Jobs of JobSet {metadata['name']}: {e}")
-    return []
-  return [job for job in jobs if not job.metadata.deletion_timestamp]
-
-
-@dataclasses.dataclass
-class WorkloadStatus:
-  """Whether a workload has started, finished or failed, per one part of it."""
-
-  started: bool
-  finished: bool
-  failed: bool
 
 
 def get_jobset_status(
@@ -249,6 +150,67 @@ def get_jobset_status(
   )
 
 
+def list_workload_jobs(
+    batch_api: kubernetes.client.BatchV1Api,
+    workload_id: str,
+    use_pathways: bool,
+    workload_kind: WorkloadKind,
+    namespace: str = "default",
+) -> list[kubernetes.client.V1Job]:
+  """List the active Kubernetes Job objects for a given workload."""
+  logging.info(
+      f"Listing jobs for workload_id: {workload_id} in namespace: {namespace}"
+  )
+  try:
+    match workload_kind:
+      case WorkloadKind.JOB:
+        job = batch_api.read_namespaced_job(
+            name=workload_id, namespace=namespace
+        )
+        jobs = [job]
+      case WorkloadKind.JOBSET:
+        label_selector = f"jobset.sigs.k8s.io/jobset-name={workload_id}"
+        if use_pathways:
+          label_selector += (
+              ",jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
+          )
+        jobs = batch_api.list_namespaced_job(
+            label_selector=label_selector,
+            namespace=namespace,
+        ).items
+      case _:
+        raise ValueError(f"Unsupported workload_kind: {workload_kind}")
+  except kubernetes.client.exceptions.ApiException as e:
+    logging.info(f"Could not get Kubernetes Job for {workload_id}: {e}")
+    return []
+
+  return [job for job in jobs if not job.metadata.deletion_timestamp]
+
+
+def list_jobset_jobs(
+    batch_api: kubernetes.client.BatchV1Api,
+    jobset: Dict[str, Any],
+    use_pathways: bool,
+) -> list[kubernetes.client.V1Job]:
+  """Returns the Jobs of the JobSet that are not being deleted.
+
+  They are selected by the UID of the JobSet, which its controller labels them
+  with, and with `use_pathways`, only those of the Pathways head are returned.
+  """
+  metadata = jobset["metadata"]
+  label_selector = f"jobset.sigs.k8s.io/jobset-uid={metadata['uid']}"
+  if use_pathways:
+    label_selector += ",jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
+  try:
+    jobs = batch_api.list_namespaced_job(
+        namespace=metadata["namespace"], label_selector=label_selector
+    ).items
+  except kubernetes.client.exceptions.ApiException as e:
+    logging.info(f"Could not list the Jobs of JobSet {metadata['name']}: {e}")
+    return []
+  return [job for job in jobs if not job.metadata.deletion_timestamp]
+
+
 def get_job_status(
     jobs: list[kubernetes.client.V1Job],
 ) -> Optional[WorkloadStatus]:
@@ -282,6 +244,44 @@ def get_job_status(
   )
 
 
+def list_workload_pods(
+    core_api: kubernetes.client.CoreV1Api,
+    workload_id: str,
+    use_pathways: bool,
+    workload_kind: WorkloadKind,
+    namespace: str = "default",
+) -> kubernetes.client.V1PodList:
+  """List pods belonging to the active Job(s) for the given workload."""
+  logging.info(
+      f"Getting pods for workload_id: {workload_id} in namespace: {namespace}"
+  )
+  batch_api = kubernetes.client.BatchV1Api(core_api.api_client)
+  jobs = list_workload_jobs(
+      batch_api,
+      workload_id,
+      use_pathways=use_pathways,
+      workload_kind=workload_kind,
+      namespace=namespace,
+  )
+  return list_job_pods(core_api, jobs, namespace=namespace)
+
+
+def list_job_pods(
+    core_api: kubernetes.client.CoreV1Api,
+    jobs: list[kubernetes.client.V1Job],
+    namespace: str = "default",
+) -> kubernetes.client.V1PodList:
+  """Lists the pods of the given Jobs."""
+  if not jobs:
+    return kubernetes.client.V1PodList(items=[])
+
+  job_names = ",".join(job.metadata.name for job in jobs)
+  return core_api.list_namespaced_pod(
+      namespace=namespace,
+      label_selector=f"job-name in ({job_names})",
+  )
+
+
 def get_pods_status(
     pods: kubernetes.client.V1PodList,
 ) -> Optional[WorkloadStatus]:
@@ -306,76 +306,6 @@ def get_pods_status(
       finished=other_phases == {"Succeeded"},
       failed="Failed" in phases,
   )
-
-
-def print_container_logs(
-    core_api: kubernetes.client.CoreV1Api,
-    namespace: str,
-    pod_name: str,
-    container_name: str,
-) -> None:
-  """Prints the full logs of a single container."""
-  try:
-    # `tail_lines` is intentionally omitted so that the whole log is returned.
-    # `_preload_content=False` streams the logs instead of buffering the whole
-    # response in memory. It returns the raw `urllib3.HTTPResponse`, which
-    # yields one `bytes` line per iteration, hence the decoding below.
-    response = core_api.read_namespaced_pod_log(
-        name=pod_name,
-        namespace=namespace,
-        container=container_name,
-        _preload_content=False,
-    )
-  except (
-      kubernetes.client.exceptions.ApiException,
-      # The Kubernetes client only converts SSL errors into `ApiException`, so
-      # connection errors surface as raw urllib3 errors.
-      urllib3.exceptions.HTTPError,
-  ) as e:
-    logging.warning(
-        "Could not retrieve logs for pod %s, container %s: %s",
-        pod_name,
-        container_name,
-        e,
-    )
-    return
-
-  logging.info(
-      "--- Logs for pod %s, container %s ---", pod_name, container_name
-  )
-  try:
-    for line in response:
-      logging.info(line.decode("utf-8", "replace").rstrip("\n"))
-  except urllib3.exceptions.HTTPError as e:
-    logging.warning(
-        "Log stream of pod %s, container %s was interrupted: %s",
-        pod_name,
-        container_name,
-        e,
-    )
-  finally:
-    # The connection is not returned to the pool automatically when the
-    # response is streamed.
-    response.release_conn()
-
-
-def print_pod_logs(
-    core_api: kubernetes.client.CoreV1Api,
-    pod: kubernetes.client.V1Pod,
-) -> None:
-  """Prints the full logs of all containers in a pod."""
-  containers = pod.spec.containers if pod.spec else None
-  if not containers:
-    logging.warning("No containers found for pod %s.", pod.metadata.name)
-    return
-
-  for container in containers:
-    print_container_logs(
-        core_api,
-        namespace=pod.metadata.namespace,
-        pod_name=pod.metadata.name,
-        container_name=container.name,
-    )
 
 
 def log_workload_pod_statuses(
@@ -442,6 +372,76 @@ def collect_pod_state(pods: kubernetes.client.V1PodList) -> WorkloadState:
     # A phase outside the five Kubernetes defines is treated as Unknown.
     buckets.get(pod.status.phase, state.unknown).append(pod)
   return state
+
+
+def print_pod_logs(
+    core_api: kubernetes.client.CoreV1Api,
+    pod: kubernetes.client.V1Pod,
+) -> None:
+  """Prints the full logs of all containers in a pod."""
+  containers = pod.spec.containers if pod.spec else None
+  if not containers:
+    logging.warning("No containers found for pod %s.", pod.metadata.name)
+    return
+
+  for container in containers:
+    print_container_logs(
+        core_api,
+        namespace=pod.metadata.namespace,
+        pod_name=pod.metadata.name,
+        container_name=container.name,
+    )
+
+
+def print_container_logs(
+    core_api: kubernetes.client.CoreV1Api,
+    namespace: str,
+    pod_name: str,
+    container_name: str,
+) -> None:
+  """Prints the full logs of a single container."""
+  try:
+    # `tail_lines` is intentionally omitted so that the whole log is returned.
+    # `_preload_content=False` streams the logs instead of buffering the whole
+    # response in memory. It returns the raw `urllib3.HTTPResponse`, which
+    # yields one `bytes` line per iteration, hence the decoding below.
+    response = core_api.read_namespaced_pod_log(
+        name=pod_name,
+        namespace=namespace,
+        container=container_name,
+        _preload_content=False,
+    )
+  except (
+      kubernetes.client.exceptions.ApiException,
+      # The Kubernetes client only converts SSL errors into `ApiException`, so
+      # connection errors surface as raw urllib3 errors.
+      urllib3.exceptions.HTTPError,
+  ) as e:
+    logging.warning(
+        "Could not retrieve logs for pod %s, container %s: %s",
+        pod_name,
+        container_name,
+        e,
+    )
+    return
+
+  logging.info(
+      "--- Logs for pod %s, container %s ---", pod_name, container_name
+  )
+  try:
+    for line in response:
+      logging.info(line.decode("utf-8", "replace").rstrip("\n"))
+  except urllib3.exceptions.HTTPError as e:
+    logging.warning(
+        "Log stream of pod %s, container %s was interrupted: %s",
+        pod_name,
+        container_name,
+        e,
+    )
+  finally:
+    # The connection is not returned to the pool automatically when the
+    # response is streamed.
+    response.release_conn()
 
 
 LOGGING_URL_FORMAT = (
