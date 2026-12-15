@@ -89,13 +89,22 @@ def list_workload_pods(
       f"Getting pods for workload_id: {workload_id} in namespace: {namespace}"
   )
   batch_api = kubernetes.client.BatchV1Api(core_api.api_client)
-  jobs = get_workload_jobs(
+  jobs = list_workload_jobs(
       batch_api,
       workload_id,
       use_pathways=use_pathways,
       workload_kind=workload_kind,
       namespace=namespace,
   )
+  return list_job_pods(core_api, jobs, namespace=namespace)
+
+
+def list_job_pods(
+    core_api: kubernetes.client.CoreV1Api,
+    jobs: list[kubernetes.client.V1Job],
+    namespace: str = "default",
+) -> kubernetes.client.V1PodList:
+  """Lists the pods of the given Jobs."""
   if not jobs:
     return kubernetes.client.V1PodList(items=[])
 
@@ -106,16 +115,16 @@ def list_workload_pods(
   )
 
 
-def get_workload_jobs(
+def list_workload_jobs(
     batch_api: kubernetes.client.BatchV1Api,
     workload_id: str,
     use_pathways: bool,
     workload_kind: WorkloadKind,
     namespace: str = "default",
 ) -> list[kubernetes.client.V1Job]:
-  """Get the active Kubernetes Job objects for a given workload."""
+  """List the active Kubernetes Job objects for a given workload."""
   logging.info(
-      f"Getting jobs for workload_id: {workload_id} in namespace: {namespace}"
+      f"Listing jobs for workload_id: {workload_id} in namespace: {namespace}"
   )
   try:
     match workload_kind:
@@ -162,104 +171,141 @@ def get_workload_jobset(
     return None
 
 
+def list_jobset_jobs(
+    batch_api: kubernetes.client.BatchV1Api,
+    jobset: Dict[str, Any],
+    use_pathways: bool,
+) -> list[kubernetes.client.V1Job]:
+  """Returns the Jobs of the JobSet that are not being deleted.
+
+  They are selected by the UID of the JobSet, which its controller labels them
+  with, and with `use_pathways`, only those of the Pathways head are returned.
+  """
+  metadata = jobset["metadata"]
+  label_selector = f"jobset.sigs.k8s.io/jobset-uid={metadata['uid']}"
+  if use_pathways:
+    label_selector += ",jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
+  try:
+    jobs = batch_api.list_namespaced_job(
+        namespace=metadata["namespace"], label_selector=label_selector
+    ).items
+  except kubernetes.client.exceptions.ApiException as e:
+    logging.info(f"Could not list the Jobs of JobSet {metadata['name']}: {e}")
+    return []
+  return [job for job in jobs if not job.metadata.deletion_timestamp]
+
+
 @dataclasses.dataclass
 class WorkloadStatus:
-  """Whether a workload has started, finished or failed."""
+  """Whether a workload has started, finished or failed, per one part of it."""
 
   started: bool
   finished: bool
   failed: bool
 
 
-def get_workload_status(
-    api_client: kubernetes.client.ApiClient,
-    workload_id: str,
-    use_pathways: bool,
-    workload_kind: WorkloadKind,
-    namespace: str = "default",
-) -> Optional[WorkloadStatus]:
-  """Returns the status of the workload's JobSet or Job, or None if not found.
+def get_jobset_status(
+    jobset: Dict[str, Any], use_pathways: bool
+) -> WorkloadStatus:
+  """Returns the status of the JobSet.
 
-  - JobSet: started once all of its Jobs are ready or have succeeded, finished
-    once it has the Completed condition or all of its Jobs have succeeded. With
-    `use_pathways`, only the Pathways head counts, as its workers keep serving
-    it until the JobSet ends.
-  - Job: started once all the pods it runs at a time are ready or have
-    succeeded, finished once it has the Complete condition.
-
-  Either has failed once it has the Failed condition, e.g. after running out of
-  restarts (JobSet) or retries (Job); until then, it recreates its failed Jobs
-  or pods.
+  The JobSet has started once all of its Jobs are ready or have succeeded, and
+  has finished once it has the Completed condition or all of its Jobs have
+  succeeded. With `use_pathways`, only the Pathways head counts, as its workers
+  keep serving it until the JobSet ends. The JobSet has failed once it has the
+  Failed condition, e.g. after running out of restarts; until then, it recreates
+  its Jobs when one of them fails.
   """
-  match workload_kind:
-    case WorkloadKind.JOBSET:
-      jobset = get_workload_jobset(
-          kubernetes.client.CustomObjectsApi(api_client),
-          workload_id,
-          namespace=namespace,
-      )
-      if not jobset:
-        return None
-      status = jobset.get("status", {})
-      replicas = {
-          rj.get("name"): rj.get("replicas", 1)
-          for rj in jobset.get("spec", {}).get("replicatedJobs", [])
-          if not use_pathways or rj.get("name") == "pathways-head"
-      }
-      # The status only covers the current Jobs: a Job is ready once all of its
-      # pods are ready or completed.
-      job_statuses = [
-          s
-          for s in status.get("replicatedJobsStatus", [])
-          if s.get("name") in replicas
-      ]
-      expected = sum(replicas.values())
-      ready = sum(s.get("ready", 0) for s in job_statuses)
-      succeeded = sum(s.get("succeeded", 0) for s in job_statuses)
-      conditions = {
-          c.get("type")
-          for c in status.get("conditions", [])
-          if c.get("status") == "True"
-      }
-      logging.info(
-          f"JobSet {workload_id}: {ready} of {expected} Job(s) ready,"
-          f" {succeeded} succeeded, {status.get('restarts', 0)} restart(s)."
-      )
-      all_succeeded = expected > 0 and succeeded >= expected
-      return WorkloadStatus(
-          started=expected > 0 and ready + succeeded >= expected,
-          finished="Completed" in conditions or all_succeeded,
-          failed="Failed" in conditions,
-      )
-    case WorkloadKind.JOB:
-      jobs = get_workload_jobs(
-          kubernetes.client.BatchV1Api(api_client),
-          workload_id,
-          use_pathways=use_pathways,
-          workload_kind=workload_kind,
-          namespace=namespace,
-      )
-      if not jobs:
-        return None
-      spec, status = jobs[0].spec, jobs[0].status
-      # A Job runs `parallelism` pods at a time, but no more than `completions`.
-      expected = min(spec.parallelism, spec.completions or spec.parallelism)
-      ready = status.ready or 0
-      succeeded = status.succeeded or 0
-      conditions = {
-          c.type for c in status.conditions or [] if c.status == "True"
-      }
-      logging.info(
-          f"Job {workload_id}: {ready} of {expected} pod(s) ready,"
-          f" {succeeded} succeeded, {status.failed or 0} failed."
-      )
-      return WorkloadStatus(
-          started=ready + succeeded >= expected,
-          finished="Complete" in conditions,
-          failed="Failed" in conditions,
-      )
-    case _:
-      raise ValueError(f"Unsupported workload_kind: {workload_kind}")
+  status = jobset.get("status", {})
+  replicas = {
+      rj.get("name"): rj.get("replicas", 1)
+      for rj in jobset.get("spec", {}).get("replicatedJobs", [])
+      if not use_pathways or rj.get("name") == "pathways-head"
+  }
+  # The status only covers the current Jobs: a Job is ready once all of its
+  # pods are ready or completed.
+  job_statuses = [
+      s
+      for s in status.get("replicatedJobsStatus", [])
+      if s.get("name") in replicas
+  ]
+  expected = sum(replicas.values())
+  ready = sum(s.get("ready", 0) for s in job_statuses)
+  succeeded = sum(s.get("succeeded", 0) for s in job_statuses)
+  conditions = {
+      c.get("type")
+      for c in status.get("conditions", [])
+      if c.get("status") == "True"
+  }
+  logging.info(
+      f"JobSet {jobset['metadata']['name']}: {ready} of {expected} Job(s)"
+      f" ready, {succeeded} succeeded, {status.get('restarts', 0)} restart(s)."
+  )
+  all_succeeded = expected > 0 and succeeded >= expected
+  return WorkloadStatus(
+      started=expected > 0 and ready + succeeded >= expected,
+      finished="Completed" in conditions or all_succeeded,
+      failed="Failed" in conditions,
+  )
+
+
+def get_job_status(
+    jobs: list[kubernetes.client.V1Job],
+) -> Optional[WorkloadStatus]:
+  """Returns the status of the given Jobs together, or None if there are none.
+
+  A Job has started once all the pods it runs at a time are ready or have
+  succeeded, has finished once it has the Complete condition, and has failed
+  once it has the Failed condition, e.g. after running out of retries. The Jobs
+  have started or finished once all of them have, and have failed once any of
+  them has.
+  """
+  if not jobs:
+    return None
+  started, finished, failed = [], [], []
+  for job in jobs:
+    spec, status = job.spec, job.status
+    # A Job runs `parallelism` pods at a time, but no more than `completions`.
+    expected = min(spec.parallelism, spec.completions or spec.parallelism)
+    ready = status.ready or 0
+    succeeded = status.succeeded or 0
+    conditions = {c.type for c in status.conditions or [] if c.status == "True"}
+    logging.info(
+        f"Job {job.metadata.name}: {ready} of {expected} pod(s) ready,"
+        f" {succeeded} succeeded, {status.failed or 0} failed."
+    )
+    started.append(ready + succeeded >= expected)
+    finished.append("Complete" in conditions)
+    failed.append("Failed" in conditions)
+  return WorkloadStatus(
+      started=all(started), finished=all(finished), failed=any(failed)
+  )
+
+
+def get_pods_status(
+    pods: kubernetes.client.V1PodList,
+) -> Optional[WorkloadStatus]:
+  """Returns the status of the given pods together, or None if there are none.
+
+  Pods being deleted are left out, as they are left over from a previous
+  attempt, and so are Failed pods for started and finished, as their Job or
+  JobSet replaces them or fails, which its own status tells. The pods have
+  started once all the others are Running or Succeeded, have finished once all
+  the others are Succeeded, and have failed once any of them is Failed.
+  """
+  phases = [
+      pod.status.phase
+      for pod in pods.items
+      if not pod.metadata.deletion_timestamp
+  ]
+  if not phases:
+    return None
+  other_phases = set(phases) - {"Failed"}
+  return WorkloadStatus(
+      started=bool(other_phases) and other_phases <= {"Running", "Succeeded"},
+      finished=other_phases == {"Succeeded"},
+      failed="Failed" in phases,
+  )
 
 
 def print_container_logs(
@@ -419,32 +465,45 @@ def wait_for_workload_start(
 ) -> bool:
   """Wait for workload to start running.
 
-  The workload is judged by the status of its JobSet or Job (see
-  `get_workload_status`), so the sensor keeps waiting while failed Jobs or pods
-  are recreated. The pods are only listed for their statuses and logs.
+  The workload is judged by its JobSet (for a JobSet workload), its Jobs and
+  their pods, see `get_jobset_status`, `get_job_status` and `get_pods_status`.
+  It has started once each of them that exists has, and has failed once the
+  JobSet, or the Job of a Job workload, has. Failed pods, and failed Jobs of a
+  JobSet, are only logged, as their Job or JobSet recreates them or fails.
   """
   core_api = get_core_api_client(project_id, region, cluster_name)
-  pods = list_workload_pods(
-      core_api,
-      workload_id,
-      use_pathways=use_pathways,
-      workload_kind=workload_kind,
-      namespace=namespace,
-  )
+  batch_api = kubernetes.client.BatchV1Api(core_api.api_client)
+  jobset = None
+  if workload_kind == WorkloadKind.JOBSET:
+    jobset = get_workload_jobset(
+        kubernetes.client.CustomObjectsApi(core_api.api_client),
+        workload_id,
+        namespace=namespace,
+    )
+    jobs = list_jobset_jobs(batch_api, jobset, use_pathways) if jobset else []
+  else:
+    jobs = list_workload_jobs(
+        batch_api,
+        workload_id,
+        use_pathways=use_pathways,
+        workload_kind=workload_kind,
+        namespace=namespace,
+    )
+  pods = list_job_pods(core_api, jobs, namespace=namespace)
   log_workload_pod_statuses(workload_id, pods)
-  status = get_workload_status(
-      core_api.api_client,
-      workload_id,
-      use_pathways=use_pathways,
-      workload_kind=workload_kind,
-      namespace=namespace,
+  jobset_status = get_jobset_status(jobset, use_pathways) if jobset else None
+  job_status = get_job_status(jobs)
+  pods_status = get_pods_status(pods)
+  # The workload itself is its JobSet, or its Job for a Job workload.
+  workload_status = (
+      jobset_status if workload_kind == WorkloadKind.JOBSET else job_status
   )
-  if not status:
+  if not workload_status:
     logging.info(
         f"Waiting for {workload_kind.value} {workload_id} to be created."
     )
     return False
-  if status.failed:
+  if workload_status.failed:
     for pod in collect_pod_state(pods).failed:
       print_pod_logs(core_api, pod)
     url = LOGGING_URL_FORMAT.format(
@@ -458,7 +517,8 @@ def wait_for_workload_start(
         f"Workload {workload_id} {workload_kind.value} failed during startup."
         f" Link to logs: {url}"
     )
-  if not status.started:
+  statuses = (jobset_status, job_status, pods_status)
+  if not all(status.started for status in statuses if status):
     logging.info(f"Waiting for workload {workload_id} to start.")
     return False
 
@@ -478,20 +538,36 @@ def wait_for_workload_completion(
 ) -> bool:
   """Wait for workload to finish successfully.
 
-  The workload is judged by the status of its JobSet or Job (see
-  `get_workload_status`), so the sensor keeps waiting while failed Jobs or pods
-  are recreated, e.g. after a node-interruption test deleted a node. The pods
-  are only listed for their statuses and logs.
+  The workload is judged by its JobSet (for a JobSet workload), its Jobs and
+  their pods, see `get_jobset_status`, `get_job_status` and `get_pods_status`.
+  It has finished once each of them that exists has, and has failed once the
+  JobSet, or the Job of a Job workload, has. Failed pods, and failed Jobs of a
+  JobSet, are only logged, as their Job or JobSet recreates them or fails, e.g.
+  after a node-interruption test deleted a node.
   """
   core_api = get_core_api_client(project_id, region, cluster_name)
-  pods = list_workload_pods(
-      core_api,
-      workload_id,
-      use_pathways=use_pathways,
-      workload_kind=workload_kind,
-      namespace=namespace,
-  )
+  batch_api = kubernetes.client.BatchV1Api(core_api.api_client)
+  jobset = None
+  if workload_kind == WorkloadKind.JOBSET:
+    jobset = get_workload_jobset(
+        kubernetes.client.CustomObjectsApi(core_api.api_client),
+        workload_id,
+        namespace=namespace,
+    )
+    jobs = list_jobset_jobs(batch_api, jobset, use_pathways) if jobset else []
+  else:
+    jobs = list_workload_jobs(
+        batch_api,
+        workload_id,
+        use_pathways=use_pathways,
+        workload_kind=workload_kind,
+        namespace=namespace,
+    )
+  pods = list_job_pods(core_api, jobs, namespace=namespace)
   log_workload_pod_statuses(workload_id, pods)
+  jobset_status = get_jobset_status(jobset, use_pathways) if jobset else None
+  job_status = get_job_status(jobs)
+  pods_status = get_pods_status(pods)
   # The link is the same whatever state the workload is in.
   url = LOGGING_URL_FORMAT.format(
       project=project_id,
@@ -500,23 +576,21 @@ def wait_for_workload_completion(
       namespace=namespace,
       workload_id=workload_id,
   )
-  status = get_workload_status(
-      core_api.api_client,
-      workload_id,
-      use_pathways=use_pathways,
-      workload_kind=workload_kind,
-      namespace=namespace,
+  # The workload itself is its JobSet, or its Job for a Job workload.
+  workload_status = (
+      jobset_status if workload_kind == WorkloadKind.JOBSET else job_status
   )
-  if not status:
+  if not workload_status:
     logging.info(f"{workload_kind.value} {workload_id} not found.")
     return False
-  if status.failed:
+  if workload_status.failed:
     for pod in collect_pod_state(pods).failed:
       print_pod_logs(core_api, pod)
     raise AirflowFailException(
         f"Workload {workload_id} {workload_kind.value} failed. Logs: {url}"
     )
-  if not status.finished:
+  statuses = (jobset_status, job_status, pods_status)
+  if not all(status.finished for status in statuses if status):
     logging.info(f"Waiting for workload {workload_id} to finish. Logs: {url}")
     return False
 
