@@ -444,6 +444,51 @@ def print_container_logs(
     response.release_conn()
 
 
+def read_workload(
+    core_api: kubernetes.client.CoreV1Api,
+    workload_id: str,
+    use_pathways: bool,
+    workload_kind: WorkloadKind,
+    namespace: str = "default",
+) -> tuple[
+    Optional[WorkloadStatus],
+    Optional[WorkloadStatus],
+    Optional[WorkloadStatus],
+    kubernetes.client.V1PodList,
+]:
+  """Reads the JobSet (for a JobSet workload), its Jobs and their pods.
+
+  Returns the statuses of the JobSet, the Jobs and the pods, each None if there
+  is none, and the pods, whose statuses it logs. The Jobs of a JobSet workload
+  are read from its JobSet, so there are none without it.
+  """
+  batch_api = kubernetes.client.BatchV1Api(core_api.api_client)
+  jobset = None
+  if workload_kind == WorkloadKind.JOBSET:
+    jobset = get_workload_jobset(
+        kubernetes.client.CustomObjectsApi(core_api.api_client),
+        workload_id,
+        namespace=namespace,
+    )
+    jobs = list_jobset_jobs(batch_api, jobset, use_pathways) if jobset else []
+  else:
+    jobs = list_workload_jobs(
+        batch_api,
+        workload_id,
+        use_pathways=use_pathways,
+        workload_kind=workload_kind,
+        namespace=namespace,
+    )
+  pods = list_job_pods(core_api, jobs, namespace=namespace)
+  log_workload_pod_statuses(workload_id, pods)
+  return (
+      get_jobset_status(jobset, use_pathways) if jobset else None,
+      get_job_status(jobs),
+      get_pods_status(pods),
+      pods,
+  )
+
+
 LOGGING_URL_FORMAT = (
     "https://console.cloud.google.com/logs/viewer"
     "?project={project}&resource=k8s_container"
@@ -472,32 +517,15 @@ def wait_for_workload_start(
   JobSet, are only logged, as their Job or JobSet recreates them or fails.
   """
   core_api = get_core_api_client(project_id, region, cluster_name)
-  batch_api = kubernetes.client.BatchV1Api(core_api.api_client)
-  jobset = None
-  if workload_kind == WorkloadKind.JOBSET:
-    jobset = get_workload_jobset(
-        kubernetes.client.CustomObjectsApi(core_api.api_client),
-        workload_id,
-        namespace=namespace,
-    )
-    jobs = list_jobset_jobs(batch_api, jobset, use_pathways) if jobset else []
-  else:
-    jobs = list_workload_jobs(
-        batch_api,
-        workload_id,
-        use_pathways=use_pathways,
-        workload_kind=workload_kind,
-        namespace=namespace,
-    )
-  pods = list_job_pods(core_api, jobs, namespace=namespace)
-  log_workload_pod_statuses(workload_id, pods)
-  jobset_status = get_jobset_status(jobset, use_pathways) if jobset else None
-  job_status = get_job_status(jobs)
-  pods_status = get_pods_status(pods)
-  # The workload itself is its JobSet, or its Job for a Job workload.
-  workload_status = (
-      jobset_status if workload_kind == WorkloadKind.JOBSET else job_status
+  jobset_status, job_status, pods_status, pods = read_workload(
+      core_api,
+      workload_id,
+      use_pathways=use_pathways,
+      workload_kind=workload_kind,
+      namespace=namespace,
   )
+  # The workload itself is its JobSet, or its Job for a Job workload.
+  workload_status = jobset_status or job_status
   if not workload_status:
     logging.info(
         f"Waiting for {workload_kind.value} {workload_id} to be created."
@@ -506,13 +534,7 @@ def wait_for_workload_start(
   if workload_status.failed:
     for pod in collect_pod_state(pods).failed:
       print_pod_logs(core_api, pod)
-    url = LOGGING_URL_FORMAT.format(
-        project=project_id,
-        region=region,
-        cluster=cluster_name,
-        namespace=namespace,
-        workload_id=workload_id,
-    )
+    url = LOGGING_URL_FORMAT.format(project=project_id, workload_id=workload_id)
     raise AirflowFailException(
         f"Workload {workload_id} {workload_kind.value} failed during startup."
         f" Link to logs: {url}"
@@ -546,40 +568,17 @@ def wait_for_workload_completion(
   after a node-interruption test deleted a node.
   """
   core_api = get_core_api_client(project_id, region, cluster_name)
-  batch_api = kubernetes.client.BatchV1Api(core_api.api_client)
-  jobset = None
-  if workload_kind == WorkloadKind.JOBSET:
-    jobset = get_workload_jobset(
-        kubernetes.client.CustomObjectsApi(core_api.api_client),
-        workload_id,
-        namespace=namespace,
-    )
-    jobs = list_jobset_jobs(batch_api, jobset, use_pathways) if jobset else []
-  else:
-    jobs = list_workload_jobs(
-        batch_api,
-        workload_id,
-        use_pathways=use_pathways,
-        workload_kind=workload_kind,
-        namespace=namespace,
-    )
-  pods = list_job_pods(core_api, jobs, namespace=namespace)
-  log_workload_pod_statuses(workload_id, pods)
-  jobset_status = get_jobset_status(jobset, use_pathways) if jobset else None
-  job_status = get_job_status(jobs)
-  pods_status = get_pods_status(pods)
-  # The link is the same whatever state the workload is in.
-  url = LOGGING_URL_FORMAT.format(
-      project=project_id,
-      region=region,
-      cluster=cluster_name,
+  jobset_status, job_status, pods_status, pods = read_workload(
+      core_api,
+      workload_id,
+      use_pathways=use_pathways,
+      workload_kind=workload_kind,
       namespace=namespace,
-      workload_id=workload_id,
   )
+  # The link is the same whatever state the workload is in.
+  url = LOGGING_URL_FORMAT.format(project=project_id, workload_id=workload_id)
   # The workload itself is its JobSet, or its Job for a Job workload.
-  workload_status = (
-      jobset_status if workload_kind == WorkloadKind.JOBSET else job_status
-  )
+  workload_status = jobset_status or job_status
   if not workload_status:
     logging.info(f"{workload_kind.value} {workload_id} not found.")
     return False
