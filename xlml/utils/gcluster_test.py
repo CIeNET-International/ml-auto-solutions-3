@@ -662,13 +662,14 @@ class GclusterTest(unittest.TestCase):
           cluster_name="test-cluster",
       )
 
-  @staticmethod
-  def _start_pod(name, phase="Running", deletion_timestamp=None):
-    pod = mock.MagicMock()
-    pod.metadata.name = name
-    pod.metadata.deletion_timestamp = deletion_timestamp
-    pod.status.phase = phase
-    return pod
+  # The tests below use the private workload classes of `gke`.
+  # pylint: disable=protected-access
+
+  # The selector of the Jobs of the current attempt of the JobSet of `_jobset`.
+  _JOBS_SELECTOR = (
+      "jobset.sigs.k8s.io/jobset-uid=test-workload-uid,"
+      "jobset.sigs.k8s.io/restart-attempt={restarts}"
+  )
 
   @staticmethod
   def _jobset(replicated_jobs, conditions=(), restarts=0):
@@ -699,1019 +700,622 @@ class GclusterTest(unittest.TestCase):
     }
 
   @staticmethod
-  def _job(parallelism, ready=0, succeeded=0, conditions=()):
+  def _job(
+      name,
+      parallelism=1,
+      ready=0,
+      succeeded=0,
+      conditions=(),
+      deletion_timestamp=None,
+  ):
     """Returns a Job with the given pod counts and True conditions."""
-    job = mock.MagicMock()
-    job.spec.parallelism = parallelism
-    job.spec.completions = parallelism
-    job.status = kubernetes.client.V1JobStatus(
-        ready=ready,
-        succeeded=succeeded,
+    return kubernetes.client.V1Job(
+        metadata=kubernetes.client.V1ObjectMeta(
+            name=name,
+            namespace="default",
+            uid=f"{name}-uid",
+            deletion_timestamp=deletion_timestamp,
+        ),
+        spec=kubernetes.client.V1JobSpec(
+            parallelism=parallelism,
+            completions=parallelism,
+            selector=kubernetes.client.V1LabelSelector(
+                match_labels={
+                    "controller-uid": f"{name}-uid",
+                    "batch.kubernetes.io/controller-uid": f"{name}-uid",
+                }
+            ),
+            template=kubernetes.client.V1PodTemplateSpec(),
+        ),
+        status=kubernetes.client.V1JobStatus(
+            ready=ready,
+            succeeded=succeeded,
+            conditions=[
+                kubernetes.client.V1JobCondition(type=c, status="True")
+                for c in conditions
+            ],
+        ),
+    )
+
+  @staticmethod
+  def _pods_selector(*jobs):
+    """Returns the selector of the pods of the given Jobs of `_job`."""
+    uids = ",".join(job.metadata.uid for job in jobs)
+    return f"batch.kubernetes.io/controller-uid in ({uids})"
+
+  @staticmethod
+  def _pod(name, phase="Running", conditions=()):
+    """Returns a pod, which is Ready if it is Running."""
+    if phase == "Running":
+      conditions = [
+          *conditions,
+          kubernetes.client.V1PodCondition(type="Ready", status="True"),
+      ]
+    return kubernetes.client.V1Pod(
+        metadata=kubernetes.client.V1ObjectMeta(name=name, namespace="default"),
+        spec=kubernetes.client.V1PodSpec(
+            containers=[kubernetes.client.V1Container(name="main")]
+        ),
+        status=kubernetes.client.V1PodStatus(
+            phase=phase, conditions=list(conditions)
+        ),
+    )
+
+  @classmethod
+  def _unscheduled_pod(cls, name):
+    """Returns a Pending pod that waits for nodes."""
+    return cls._pod(
+        name,
+        phase="Pending",
         conditions=[
-            kubernetes.client.V1JobCondition(type=c, status="True")
-            for c in conditions
+            kubernetes.client.V1PodCondition(
+                type="PodScheduled",
+                status="False",
+                reason="Unschedulable",
+                message="0/4 nodes are available: 4 Insufficient "
+                "google.com/tpu.",
+            )
         ],
     )
-    return job
 
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_all_jobs_ready(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
-    """Returns True when all Jobs of the JobSet are ready."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-main-job-0-0"),
-            self._start_pod("test-workload-main-job-1-0"),
+  def _cluster(self, jobset=None, jobs=(), job=None):
+    """Patches the Kubernetes API so the cluster holds the given objects.
+
+    Args:
+      jobset: The JobSet the cluster returns, if any.
+      jobs: The `(job, pods)` pairs of the Jobs of the current attempt of the
+        JobSet, which the cluster lists by the labels of that attempt.
+      job: The `(job, pods)` pair of the Job the cluster returns by name.
+
+    Returns:
+      The mocked core, custom objects and batch API clients.
+    """
+    core_api = mock.MagicMock()
+    custom_api = mock.MagicMock()
+    batch_api = mock.MagicMock()
+    not_found = kubernetes.client.exceptions.ApiException(status=404)
+    pods_by_selector = {}
+    if jobset is None:
+      custom_api.get_namespaced_custom_object.side_effect = not_found
+    else:
+      custom_api.get_namespaced_custom_object.return_value = jobset
+      batch_api.list_namespaced_job.return_value = kubernetes.client.V1JobList(
+          items=[j for j, _ in jobs]
+      )
+      if jobs:
+        pods_by_selector[self._pods_selector(*(j for j, _ in jobs))] = [
+            pod for j, pods in jobs for pod in self._owned(j, pods)
         ]
+    if job is None:
+      batch_api.read_namespaced_job.side_effect = not_found
+    else:
+      batch_api.read_namespaced_job.return_value = job[0]
+      pods_by_selector[self._pods_selector(job[0])] = self._owned(*job)
+    core_api.list_namespaced_pod.side_effect = (
+        lambda namespace, label_selector: kubernetes.client.V1PodList(
+            items=pods_by_selector.get(label_selector, [])
+        )
     )
-    mock_get_jobset.return_value = self._jobset([("main-job", 2, 2, 0)])
+    for target, client in (
+        ("xlml.utils.gke.get_core_api_client", core_api),
+        ("kubernetes.client.CustomObjectsApi", custom_api),
+        ("kubernetes.client.BatchV1Api", batch_api),
+    ):
+      patcher = mock.patch(target, return_value=client)
+      patcher.start()
+      self.addCleanup(patcher.stop)
+    return core_api, custom_api, batch_api
 
-    started = gke.wait_for_workload_start.function(
+  @staticmethod
+  def _owned(job, pods):
+    """Labels the pods as those of the Job, and returns them."""
+    for pod in pods:
+      pod.metadata.labels = {
+          "batch.kubernetes.io/controller-uid": job.metadata.uid
+      }
+    return list(pods)
+
+  def _printed_pods(self):
+    """Patches `_Pod.print_logs` and returns the names of the printed pods."""
+    patcher = mock.patch.object(gke._Pod, "print_logs", autospec=True)
+    mock_print_logs = patcher.start()
+    self.addCleanup(patcher.stop)
+    return lambda: [c.args[0].name for c in mock_print_logs.call_args_list]
+
+  @staticmethod
+  def _poke(sensor, workload_kind=gke.WorkloadKind.JOBSET, use_pathways=False):
+    """Pokes the sensor once for the test workload."""
+    return sensor.function(
         workload_id="test-workload",
         project_id="test-project",
         region="us-central1",
         cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
+        use_pathways=use_pathways,
+        workload_kind=workload_kind,
     )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once_with(
-        mock.ANY, mock_get_jobset.return_value, False
-    )
-    # The JobSet is read with the client of the core API, not a new one.
-    self.assertIs(
-        mock_get_jobset.call_args.args[0].api_client,
-        mock_get_client.return_value.api_client,
-    )
-    self.assertTrue(started)
 
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_some_jobs_ready(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
+  def test_wait_for_workload_start_all_jobs_ready(self):
+    """Returns True once all Jobs of the JobSet are ready."""
+    job_0, job_1 = self._job("job-0", ready=1), self._job("job-1", ready=1)
+    core_api, custom_api, batch_api = self._cluster(
+        jobset=self._jobset([("main-job", 2, 2, 0)]),
+        jobs=[
+            (job_0, [self._pod("test-workload-main-job-0-0")]),
+            (job_1, [self._pod("test-workload-main-job-1-0")]),
+        ],
+    )
+
+    self.assertTrue(self._poke(gke.wait_for_workload_start))
+    custom_api.get_namespaced_custom_object.assert_called_once_with(
+        group="jobset.x-k8s.io",
+        version="v1alpha2",
+        namespace="default",
+        plural="jobsets",
+        name="test-workload",
+    )
+    # The workload is read top-down in three calls: the JobSet, the Jobs of
+    # its current attempt, then the pods of those Jobs.
+    batch_api.list_namespaced_job.assert_called_once_with(
+        namespace="default",
+        label_selector=self._JOBS_SELECTOR.format(restarts=0),
+    )
+    core_api.list_namespaced_pod.assert_called_once_with(
+        namespace="default", label_selector=self._pods_selector(job_0, job_1)
+    )
+    batch_api.read_namespaced_job.assert_not_called()
+
+  def test_wait_for_workload_start_some_jobs_ready(self):
     """Returns False while only some Jobs of the JobSet are ready."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-main-job-0-0", phase="Pending"),
-            self._start_pod("test-workload-main-job-1-0"),
-        ]
+    self._cluster(
+        jobset=self._jobset([("main-job", 2, 1, 0)]),
+        jobs=[
+            (self._job("job-0", ready=1), [self._pod("p-0")]),
+            (self._job("job-1"), [self._pod("p-1", phase="Pending")]),
+        ],
     )
-    mock_get_jobset.return_value = self._jobset([("main-job", 2, 1, 0)])
 
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertFalse(started)
+    self.assertFalse(self._poke(gke.wait_for_workload_start))
 
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_succeeded_jobs_count_as_started(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
+  def test_wait_for_workload_start_succeeded_jobs_count_as_started(self):
     """Returns True when the Jobs that are not ready have already succeeded."""
-    mock_list_pods.return_value = mock.MagicMock(items=[])
-    mock_get_jobset.return_value = self._jobset([("main-job", 2, 1, 1)])
+    self._cluster(jobset=self._jobset([("main-job", 2, 1, 1)]))
 
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertTrue(started)
+    self.assertTrue(self._poke(gke.wait_for_workload_start))
 
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_no_jobset(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
-    """Returns False when the JobSet does not exist yet."""
-    mock_list_pods.return_value = mock.MagicMock(items=[])
-    mock_get_jobset.return_value = None
+  def test_wait_for_workload_start_no_jobset(self):
+    """Returns False without listing more when the JobSet does not exist yet."""
+    core_api, _, batch_api = self._cluster()
 
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_not_called()
-    self.assertFalse(started)
+    self.assertFalse(self._poke(gke.wait_for_workload_start))
+    batch_api.list_namespaced_job.assert_not_called()
+    core_api.list_namespaced_pod.assert_not_called()
 
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_failed_pod_of_restarting_jobset(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_print_pod_logs,
-      mock_list_jobs,
-  ):
-    """Returns False when a pod failed but its JobSet has not.
+  def test_wait_for_workload_start_restarting_jobset(self):
+    """Waits for the current attempt of a JobSet that restarted.
 
     The JobSet recreates its Jobs, e.g. after JAX's distributed initialization
     timed out on the pods of one slice while the other slice was not scheduled.
+    Only the Jobs of the new attempt are listed, and they are not ready yet.
     """
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-main-job-0-0", phase="Failed"),
-            self._start_pod("test-workload-main-job-1-0"),
-        ]
-    )
-    mock_get_jobset.return_value = self._jobset(
-        [("main-job", 2, 1, 0)], restarts=1
+    printed_pods = self._printed_pods()
+    _, _, batch_api = self._cluster(
+        jobset=self._jobset([("main-job", 2, 0, 0)], restarts=1),
+        jobs=[(self._job("job-0"), [self._pod("p-0", phase="Pending")])],
     )
 
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    mock_print_pod_logs.assert_not_called()
-    self.assertFalse(started)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_failed_jobset(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_print_pod_logs,
-      mock_list_jobs,
-  ):
-    """Fails with AirflowFailException once the JobSet has failed."""
-    failed_pod = self._start_pod("test-workload-main-job-0-0", phase="Failed")
-    mock_list_pods.return_value = mock.MagicMock(items=[failed_pod])
-    mock_get_jobset.return_value = self._jobset(
-        [("main-job", 1, 0, 0)],
-        conditions=[{"type": "Failed", "status": "True"}],
-    )
-
-    with self.assertRaises(AirflowFailException):
-      gke.wait_for_workload_start.function(
-          workload_id="test-workload",
-          project_id="test-project",
-          region="us-central1",
-          cluster_name="test-cluster",
-          use_pathways=False,
-          workload_kind=gke.WorkloadKind.JOBSET,
-      )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    mock_print_pod_logs.assert_called_once_with(
-        mock_get_client.return_value, failed_pod
-    )
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_pathways_head_ready(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
-    """Returns True for Pathways once the head is ready, before the workers."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[self._start_pod("test-workload-pathways-head-0-0")]
-    )
-    mock_get_jobset.return_value = self._jobset(
-        [("pathways-head", 1, 1, 0), ("worker", 2, 0, 0)]
-    )
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=True,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertTrue(started)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_pathways_head_not_ready(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
-    """Returns False for Pathways while the head is not ready."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-pathways-head-0-0", phase="Pending")
-        ]
-    )
-    mock_get_jobset.return_value = self._jobset(
-        [("pathways-head", 1, 0, 0), ("worker", 2, 2, 0)]
-    )
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=True,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertFalse(started)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_pathways_without_head(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
-    """Returns False for Pathways when the JobSet has no head to wait for."""
-    mock_list_pods.return_value = mock.MagicMock(items=[])
-    mock_get_jobset.return_value = self._jobset([("main-job", 2, 2, 0)])
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=True,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertFalse(started)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_job_of_jobset_not_ready(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
-    """Returns False when the JobSet is ready but one of its Jobs is not."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-main-job-0-0"),
-            self._start_pod("test-workload-main-job-1-0"),
-        ]
-    )
-    mock_get_jobset.return_value = self._jobset([("main-job", 2, 2, 0)])
-    mock_list_jobs.return_value = [self._job(1, ready=1), self._job(1)]
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    self.assertFalse(started)
-
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.list_jobset_jobs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_failed_job_of_jobset(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_list_jobs,
-      mock_print_pod_logs,
-  ):
-    """Returns False when a Job failed but the JobSet restarts instead."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-main-job-0-0", phase="Failed"),
-            self._start_pod("test-workload-main-job-1-0"),
-        ]
-    )
-    mock_get_jobset.return_value = self._jobset([("main-job", 2, 1, 0)])
-    mock_list_jobs.return_value = [
-        self._job(1, conditions=["Failed"]),
-        self._job(1, ready=1),
-    ]
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_print_pod_logs.assert_not_called()
-    self.assertFalse(started)
-
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_job_all_ready(
-      self, mock_get_client, mock_list_pods, mock_list_jobs
-  ):
-    """Returns True when all pods of the Job are ready."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-0"),
-            self._start_pod("test-workload-1"),
-        ]
-    )
-    mock_list_jobs.return_value = [self._job(2, ready=2)]
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-    )
-    mock_get_client.assert_called_once()
-    # The Job is read with the client of the core API, not a new one.
-    self.assertIs(
-        mock_list_jobs.call_args.args[0].api_client,
-        mock_get_client.return_value.api_client,
-    )
-    self.assertTrue(started)
-
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_job_some_ready(
-      self, mock_get_client, mock_list_pods, mock_list_jobs
-  ):
-    """Returns False while only some pods of the Job are ready."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-0"),
-            self._start_pod("test-workload-1", phase="Pending"),
-        ]
-    )
-    mock_list_jobs.return_value = [self._job(2, ready=1)]
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-    )
-    mock_get_client.assert_called_once()
-    self.assertFalse(started)
-
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_no_job(
-      self, mock_get_client, mock_list_pods, mock_list_jobs
-  ):
-    """Returns False when the Job does not exist yet."""
-    mock_list_pods.return_value = mock.MagicMock(items=[])
-    mock_list_jobs.return_value = []
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-    )
-    mock_get_client.assert_called_once()
-    self.assertFalse(started)
-
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_failed_pod_of_retrying_job(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_list_jobs,
-      mock_print_pod_logs,
-  ):
-    """Returns False when a pod failed but its Job has not, as it retries."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-0", phase="Failed"),
-            self._start_pod("test-workload-1", phase="Pending"),
-        ]
-    )
-    mock_list_jobs.return_value = [self._job(1)]
-
-    started = gke.wait_for_workload_start.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-    )
-    mock_get_client.assert_called_once()
-    mock_print_pod_logs.assert_not_called()
-    self.assertFalse(started)
-
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_start_failed_job(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_list_jobs,
-      mock_print_pod_logs,
-  ):
-    """Fails with AirflowFailException once the Job has failed."""
-    failed_pod = self._start_pod("test-workload-0", phase="Failed")
-    mock_list_pods.return_value = mock.MagicMock(items=[failed_pod])
-    mock_list_jobs.return_value = [self._job(1, conditions=["Failed"])]
-
-    with self.assertRaises(AirflowFailException):
-      gke.wait_for_workload_start.function(
-          workload_id="test-workload",
-          project_id="test-project",
-          region="us-central1",
-          cluster_name="test-cluster",
-          use_pathways=False,
-          workload_kind=gke.WorkloadKind.JOB,
-      )
-    mock_get_client.assert_called_once()
-    mock_print_pod_logs.assert_called_once_with(
-        mock_get_client.return_value, failed_pod
-    )
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_succeeded(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_print_pod_logs,
-      mock_list_jobs,
-  ):
-    """Returns True and prints the pod logs once the JobSet has completed."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-main-job-0-0", phase="Succeeded"),
-            self._start_pod("test-workload-main-job-1-0", phase="Succeeded"),
-        ]
-    )
-    mock_get_jobset.return_value = self._jobset(
-        [("main-job", 2, 0, 2)],
-        conditions=[{"type": "Completed", "status": "True"}],
-    )
-
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertEqual(mock_print_pod_logs.call_count, 2)
-    self.assertTrue(completed)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_still_running(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
-    """Returns False while the Jobs of the JobSet are still running."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[self._start_pod("test-workload-main-job-0-0")]
-    )
-    mock_get_jobset.return_value = self._jobset([("main-job", 2, 2, 0)])
-
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertFalse(completed)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_restarting_jobset(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_print_pod_logs,
-      mock_list_jobs,
-  ):
-    """Returns False when a pod failed but its JobSet has not.
-
-    The JobSet recreates its Jobs, e.g. after a node-interruption test deleted
-    the node of one of their pods.
-    """
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-main-job-0-0", phase="Failed"),
-            self._start_pod("test-workload-main-job-1-0"),
-        ]
-    )
-    mock_get_jobset.return_value = self._jobset(
-        [("main-job", 2, 1, 0)], restarts=1
-    )
-
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    mock_print_pod_logs.assert_not_called()
-    self.assertFalse(completed)
-
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_failed_pod_while_other_running(
-      self, mock_get_client, mock_get_jobset
-  ):
-    """Returns False when a pod is Failed while another is still Running."""
-    mock_core_api = mock.MagicMock()
-    mock_get_client.return_value = mock_core_api
-    mock_batch_api = mock.MagicMock()
-
-    main_job = self._job(2, ready=1)
-    main_job.metadata.name = "test-workload-main-job-0"
-    main_job.metadata.deletion_timestamp = None
-    mock_job_list = mock.MagicMock()
-    mock_job_list.items = [main_job]
-    mock_batch_api.list_namespaced_job.return_value = mock_job_list
-
-    failed_pod = mock.MagicMock()
-    failed_pod.metadata.name = "test-workload-main-job-0-0-abc"
-    failed_pod.metadata.deletion_timestamp = None
-    failed_pod.status.phase = "Failed"
-    failed_pod.status.container_statuses = []
-
-    running_pod = mock.MagicMock()
-    running_pod.metadata.name = "test-workload-main-job-0-1-def"
-    running_pod.metadata.deletion_timestamp = None
-    running_pod.status.phase = "Running"
-    running_pod.status.container_statuses = []
-
-    mock_pod_list = mock.MagicMock()
-    mock_pod_list.items = [failed_pod, running_pod]
-    mock_core_api.list_namespaced_pod.return_value = mock_pod_list
-    mock_get_jobset.return_value = self._jobset([("main-job", 1, 0, 0)])
-
-    with mock.patch.object(
-        kubernetes.client, "BatchV1Api", return_value=mock_batch_api
-    ):
-      completed = gke.wait_for_workload_completion.function(
-          workload_id="test-workload",
-          project_id="test-project",
-          region="us-central1",
-          cluster_name="test-cluster",
-          use_pathways=False,
-          workload_kind=gke.WorkloadKind.JOBSET,
-      )
-
-    self.assertFalse(completed)
-    mock_batch_api.list_namespaced_job.assert_called_once_with(
-        label_selector="jobset.sigs.k8s.io/jobset-uid=test-workload-uid",
+    self.assertFalse(self._poke(gke.wait_for_workload_start))
+    batch_api.list_namespaced_job.assert_called_once_with(
         namespace="default",
+        label_selector=self._JOBS_SELECTOR.format(restarts=1),
     )
-    mock_core_api.list_namespaced_pod.assert_called_once_with(
-        namespace="default",
-        label_selector="job-name in (test-workload-main-job-0)",
-    )
+    self.assertEqual(printed_pods(), [])
 
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_pathways_head_succeeded_workers_failed(
-      self, mock_get_client, mock_get_jobset
-  ):
-    """Returns True for Pathways when head Succeeded and workers Failed."""
-    mock_core_api = mock.MagicMock()
-    mock_get_client.return_value = mock_core_api
-    mock_batch_api = mock.MagicMock()
-
-    head_job = self._job(1, succeeded=1, conditions=["Complete"])
-    head_job.metadata.name = "test-workload-pathways-head-0"
-    head_job.metadata.deletion_timestamp = None
-    worker_job = mock.MagicMock()
-    worker_job.metadata.name = "test-workload-worker-0"
-    worker_job.metadata.deletion_timestamp = None
-
-    def list_jobs(label_selector, namespace):
-      del namespace
-      job_list = mock.MagicMock()
-      if (
-          "jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
-          in label_selector
-      ):
-        job_list.items = [head_job]
-      else:
-        job_list.items = [head_job, worker_job]
-      return job_list
-
-    mock_batch_api.list_namespaced_job.side_effect = list_jobs
-
-    head_pod = mock.MagicMock()
-    head_pod.metadata.name = "test-workload-pathways-head-0-0-abc"
-    head_pod.metadata.deletion_timestamp = None
-    head_pod.status.phase = "Succeeded"
-    head_pod.status.container_statuses = []
-
-    worker_pod = mock.MagicMock()
-    worker_pod.metadata.name = "test-workload-worker-0-0-def"
-    worker_pod.status.phase = "Failed"
-    worker_pod.status.container_statuses = []
-
-    def list_pods(namespace, label_selector):
-      del namespace
-      pod_list = mock.MagicMock()
-      if label_selector == "job-name in (test-workload-pathways-head-0)":
-        pod_list.items = [head_pod]
-      else:
-        pod_list.items = [head_pod, worker_pod]
-      return pod_list
-
-    mock_core_api.list_namespaced_pod.side_effect = list_pods
-    # Without a success policy over the head, the JobSet itself does not
-    # complete when the head succeeds.
-    mock_get_jobset.return_value = self._jobset(
-        [("pathways-head", 1, 0, 1), ("worker", 1, 0, 0)]
-    )
-
-    with mock.patch.object(
-        kubernetes.client, "BatchV1Api", return_value=mock_batch_api
-    ):
-      completed = gke.wait_for_workload_completion.function(
-          workload_id="test-workload",
-          project_id="test-project",
-          region="us-central1",
-          cluster_name="test-cluster",
-          use_pathways=True,
-          workload_kind=gke.WorkloadKind.JOBSET,
-      )
-
-    self.assertTrue(completed)
-    mock_batch_api.list_namespaced_job.assert_called_once_with(
-        label_selector=(
-            "jobset.sigs.k8s.io/jobset-uid=test-workload-uid,"
-            "jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
-        ),
-        namespace="default",
-    )
-    mock_core_api.list_namespaced_pod.assert_called_once_with(
-        namespace="default",
-        label_selector="job-name in (test-workload-pathways-head-0)",
-    )
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_pathways_head_running(
-      self, mock_get_client, mock_list_pods, mock_get_jobset, mock_list_jobs
-  ):
-    """Returns False for Pathways while the head runs, whatever the workers."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[self._start_pod("test-workload-pathways-head-0-0")]
-    )
-    mock_get_jobset.return_value = self._jobset(
-        [("pathways-head", 1, 1, 0), ("worker", 2, 0, 2)]
-    )
-
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=True,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertFalse(completed)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_failed(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_print_pod_logs,
-      mock_list_jobs,
-  ):
-    """Raises AirflowFailException once the JobSet has failed."""
-    failed_pod = self._start_pod("test-workload-main-job-0-0", phase="Failed")
-    mock_list_pods.return_value = mock.MagicMock(items=[failed_pod])
-    mock_get_jobset.return_value = self._jobset(
-        [("main-job", 1, 0, 0)],
-        conditions=[{"type": "Failed", "status": "True"}],
-    )
-
-    with self.assertRaises(AirflowFailException):
-      gke.wait_for_workload_completion.function(
-          workload_id="test-workload",
-          project_id="test-project",
-          region="us-central1",
-          cluster_name="test-cluster",
-          use_pathways=False,
-          workload_kind=gke.WorkloadKind.JOBSET,
-      )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    mock_print_pod_logs.assert_called_once_with(
-        mock_get_client.return_value, failed_pod
-    )
-
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_job_complete(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_list_jobs,
-      mock_print_pod_logs,
-  ):
-    """Returns True and prints the pod logs once the Job is complete."""
-    succeeded_pod = self._start_pod("test-workload-0", phase="Succeeded")
-    mock_list_pods.return_value = mock.MagicMock(items=[succeeded_pod])
-    mock_list_jobs.return_value = [
-        self._job(1, succeeded=1, conditions=["Complete"])
-    ]
-
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-    )
-    mock_get_client.assert_called_once()
-    mock_print_pod_logs.assert_called_once_with(
-        mock_get_client.return_value, succeeded_pod
-    )
-    self.assertTrue(completed)
-
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_job_failed(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_list_jobs,
-      mock_print_pod_logs,
-  ):
-    """Raises AirflowFailException once the Job has failed."""
-    failed_pod = self._start_pod("test-workload-0", phase="Failed")
-    mock_list_pods.return_value = mock.MagicMock(items=[failed_pod])
-    mock_list_jobs.return_value = [self._job(1, conditions=["Failed"])]
-
-    with self.assertRaises(AirflowFailException):
-      gke.wait_for_workload_completion.function(
-          workload_id="test-workload",
-          project_id="test-project",
-          region="us-central1",
-          cluster_name="test-cluster",
-          use_pathways=False,
-          workload_kind=gke.WorkloadKind.JOB,
-      )
-    mock_get_client.assert_called_once()
-    mock_print_pod_logs.assert_called_once_with(
-        mock_get_client.return_value, failed_pod
-    )
-
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_job_condition_false(
-      self, mock_get_client, mock_list_pods, mock_list_jobs
-  ):
-    """Returns False while the Complete condition of the Job is not True."""
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[self._start_pod("test-workload-0")]
-    )
-    job = self._job(1, ready=1)
-    job.status.conditions = [
-        kubernetes.client.V1JobCondition(type="Complete", status="False")
-    ]
-    mock_list_jobs.return_value = [job]
-
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-    )
-    mock_get_client.assert_called_once()
-    self.assertFalse(completed)
-
-  @mock.patch("xlml.utils.gke.print_pod_logs")
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_retried_pod_of_job(
-      self, mock_get_client, mock_list_pods, mock_list_jobs, mock_print_pod_logs
-  ):
-    """Returns True once the Job is complete, though it retried a failed pod."""
-    succeeded_pod = self._start_pod("test-workload-1", phase="Succeeded")
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-0", phase="Failed"),
-            succeeded_pod,
-        ]
-    )
-    mock_list_jobs.return_value = [
-        self._job(1, succeeded=1, conditions=["Complete"])
-    ]
-
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-    )
-    mock_get_client.assert_called_once()
-    mock_print_pod_logs.assert_called_once_with(
-        mock_get_client.return_value, succeeded_pod
-    )
-    self.assertTrue(completed)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_no_pods_jobset_completed(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_list_jobs,
-  ):
-    """Checks JobSet CRD status Completed when pod list is empty for JOBSET."""
-    mock_pod_list = mock.MagicMock()
-    mock_pod_list.items = []
-    mock_list_pods.return_value = mock_pod_list
-
-    mock_get_jobset.return_value = self._jobset(
-        [], conditions=[{"type": "Completed", "status": "True"}]
-    )
-
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertTrue(completed)
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_no_pods_jobset_failed(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_list_jobs,
-  ):
-    """Raises AirflowFailException on JobSet CRD status Failed for JOBSET."""
-    mock_pod_list = mock.MagicMock()
-    mock_pod_list.items = []
-    mock_list_pods.return_value = mock_pod_list
-
-    mock_get_jobset.return_value = self._jobset(
-        [], conditions=[{"type": "Failed", "status": "True"}]
-    )
-
-    with self.assertRaises(AirflowFailException):
-      gke.wait_for_workload_completion.function(
-          workload_id="test-workload",
-          project_id="test-project",
-          region="us-central1",
-          cluster_name="test-cluster",
-          use_pathways=False,
-          workload_kind=gke.WorkloadKind.JOBSET,
-      )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-
-  @mock.patch("xlml.utils.gke.list_jobset_jobs", return_value=[])
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.get_core_api_client")
-  def test_wait_for_workload_completion_no_pods_jobset_status_false(
-      self,
-      mock_get_client,
-      mock_list_pods,
-      mock_get_jobset,
-      mock_list_jobs,
-  ):
-    """Returns False when JobSet conditions have status False."""
-    mock_pod_list = mock.MagicMock()
-    mock_pod_list.items = []
-    mock_list_pods.return_value = mock_pod_list
-
-    mock_get_jobset.return_value = self._jobset(
-        [],
-        conditions=[
-            {"type": "Completed", "status": "False"},
-            {"type": "Failed", "status": "False"},
+  def test_wait_for_workload_start_failed_pod_before_restart(self):
+    """Returns False when a pod failed but the JobSet has not: it restarts."""
+    printed_pods = self._printed_pods()
+    self._cluster(
+        jobset=self._jobset([("main-job", 2, 1, 0)]),
+        jobs=[
+            (self._job("job-0"), [self._pod("p-0", phase="Failed")]),
+            (self._job("job-1", ready=1), [self._pod("p-1")]),
         ],
     )
 
-    completed = gke.wait_for_workload_completion.function(
-        workload_id="test-workload",
-        project_id="test-project",
-        region="us-central1",
-        cluster_name="test-cluster",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
+    self.assertFalse(self._poke(gke.wait_for_workload_start))
+    self.assertEqual(printed_pods(), [])
+
+  def test_wait_for_workload_start_failed_jobset(self):
+    """Fails once the JobSet has failed, printing the logs of Failed pods."""
+    printed_pods = self._printed_pods()
+    _, _, batch_api = self._cluster(
+        jobset=self._jobset(
+            [("main-job", 2, 1, 0)],
+            conditions=[{"type": "Failed", "status": "True"}],
+            restarts=3,
+        ),
+        jobs=[
+            (self._job("job-0"), [self._pod("p-0", phase="Failed")]),
+            (self._job("job-1", ready=1), [self._pod("p-1")]),
+        ],
     )
-    mock_get_client.assert_called_once()
-    mock_list_jobs.assert_called_once()
-    self.assertFalse(completed)
+
+    with self.assertRaises(AirflowFailException):
+      self._poke(gke.wait_for_workload_start)
+    batch_api.list_namespaced_job.assert_called_once_with(
+        namespace="default",
+        label_selector=self._JOBS_SELECTOR.format(restarts=3),
+    )
+    self.assertEqual(printed_pods(), ["p-0"])
+
+  def test_wait_for_workload_start_pathways_workers_pending(self):
+    """Returns False for Pathways while the head runs but workers are Pending.
+
+    E.g. while the cluster adds the TPU nodes of the workers. Why the pods of
+    the workers are not scheduled is logged.
+    """
+    self._cluster(
+        jobset=self._jobset([("pathways-head", 1, 1, 0), ("worker", 2, 0, 0)]),
+        jobs=[
+            (self._job("head-0", ready=1), [self._pod("head-0-0")]),
+            (self._job("worker-0"), [self._unscheduled_pod("worker-0-0")]),
+            (self._job("worker-1"), [self._unscheduled_pod("worker-1-0")]),
+        ],
+    )
+
+    with self.assertLogs(level="WARNING") as logs:
+      self.assertFalse(
+          self._poke(gke.wait_for_workload_start, use_pathways=True)
+      )
+    self.assertIn("Insufficient google.com/tpu", "\n".join(logs.output))
+
+  def test_wait_for_workload_start_pathways_all_ready(self):
+    """Returns True for Pathways once both the head and workers are ready."""
+    self._cluster(
+        jobset=self._jobset([("pathways-head", 1, 1, 0), ("worker", 2, 2, 0)])
+    )
+
+    self.assertTrue(self._poke(gke.wait_for_workload_start, use_pathways=True))
+
+  def test_wait_for_workload_start_pathways_head_not_ready(self):
+    """Returns False for Pathways while the head is not ready."""
+    self._cluster(
+        jobset=self._jobset([("pathways-head", 1, 0, 0), ("worker", 2, 2, 0)])
+    )
+
+    self.assertFalse(self._poke(gke.wait_for_workload_start, use_pathways=True))
+
+  def test_wait_for_workload_start_pathways_completed_before_poke(self):
+    """Returns True when the JobSet completed before the sensor saw it ready.
+
+    Once the head succeeds, the JobSet controller deletes the Jobs of the
+    workers, so they are no longer ready.
+    """
+    self._cluster(
+        jobset=self._jobset(
+            [("pathways-head", 1, 0, 1), ("worker", 2, 0, 0)],
+            conditions=[{"type": "Completed", "status": "True"}],
+        )
+    )
+
+    self.assertTrue(self._poke(gke.wait_for_workload_start, use_pathways=True))
+
+  def test_wait_for_workload_start_judges_without_pods_on_list_error(self):
+    """Judges the JobSet even when its pods, only logged, cannot be listed."""
+    core_api, _, _ = self._cluster(
+        jobset=self._jobset([("main-job", 1, 1, 0)]),
+        jobs=[(self._job("job-0", ready=1), [self._pod("p-0")])],
+    )
+    core_api.list_namespaced_pod.side_effect = (
+        kubernetes.client.exceptions.ApiException(status=500)
+    )
+
+    with self.assertLogs(level="WARNING") as logs:
+      self.assertTrue(self._poke(gke.wait_for_workload_start))
+    self.assertIn("Could not list the pods", "\n".join(logs.output))
+
+  def test_wait_for_workload_start_judges_without_jobs_on_list_error(self):
+    """Judges the JobSet even when its Jobs, only logged, cannot be listed."""
+    core_api, _, batch_api = self._cluster(
+        jobset=self._jobset([("main-job", 2, 2, 0)])
+    )
+    batch_api.list_namespaced_job.side_effect = (
+        kubernetes.client.exceptions.ApiException(status=500)
+    )
+
+    with self.assertLogs(level="WARNING") as logs:
+      self.assertTrue(self._poke(gke.wait_for_workload_start))
+    self.assertIn("Could not list the Jobs", "\n".join(logs.output))
+    core_api.list_namespaced_pod.assert_not_called()
+
+  def test_wait_for_workload_start_job_all_ready(self):
+    """Returns True once all pods of the Job are ready."""
+    job = self._job("test-workload", parallelism=2, ready=2)
+    core_api, _, batch_api = self._cluster(
+        job=(job, [self._pod("test-workload-0"), self._pod("test-workload-1")])
+    )
+
+    self.assertTrue(
+        self._poke(
+            gke.wait_for_workload_start, workload_kind=gke.WorkloadKind.JOB
+        )
+    )
+    batch_api.read_namespaced_job.assert_called_once_with(
+        name="test-workload", namespace="default"
+    )
+    core_api.list_namespaced_pod.assert_called_once_with(
+        namespace="default", label_selector=self._pods_selector(job)
+    )
+
+  def test_wait_for_workload_start_job_some_ready(self):
+    """Returns False while only some pods of the Job are ready."""
+    self._cluster(
+        job=(
+            self._job("test-workload", parallelism=2, ready=1),
+            [self._pod("p-0"), self._pod("p-1", phase="Pending")],
+        )
+    )
+
+    self.assertFalse(
+        self._poke(
+            gke.wait_for_workload_start, workload_kind=gke.WorkloadKind.JOB
+        )
+    )
+
+  def test_wait_for_workload_start_no_job(self):
+    """Returns False without listing pods when the Job does not exist yet."""
+    core_api, _, _ = self._cluster()
+
+    self.assertFalse(
+        self._poke(
+            gke.wait_for_workload_start, workload_kind=gke.WorkloadKind.JOB
+        )
+    )
+    core_api.list_namespaced_pod.assert_not_called()
+
+  def test_wait_for_workload_start_job_being_deleted(self):
+    """Returns False when the Job is being deleted, as it is not active."""
+    self._cluster(
+        job=(
+            self._job(
+                "test-workload",
+                ready=1,
+                deletion_timestamp=datetime.datetime(2026, 1, 1),
+            ),
+            [],
+        )
+    )
+
+    self.assertFalse(
+        self._poke(
+            gke.wait_for_workload_start, workload_kind=gke.WorkloadKind.JOB
+        )
+    )
+
+  def test_wait_for_workload_start_failed_pod_of_retrying_job(self):
+    """Returns False when a pod failed but its Job has not, as it retries."""
+    printed_pods = self._printed_pods()
+    self._cluster(
+        job=(
+            self._job("test-workload"),
+            [self._pod("p-0", phase="Failed"), self._pod("p-1", "Pending")],
+        )
+    )
+
+    self.assertFalse(
+        self._poke(
+            gke.wait_for_workload_start, workload_kind=gke.WorkloadKind.JOB
+        )
+    )
+    self.assertEqual(printed_pods(), [])
+
+  def test_wait_for_workload_start_failed_job(self):
+    """Fails once the Job has failed, printing the logs of its Failed pods."""
+    printed_pods = self._printed_pods()
+    self._cluster(
+        job=(
+            self._job("test-workload", conditions=["Failed"]),
+            [self._pod("p-0", phase="Failed")],
+        )
+    )
+
+    with self.assertRaises(AirflowFailException):
+      self._poke(
+          gke.wait_for_workload_start, workload_kind=gke.WorkloadKind.JOB
+      )
+    self.assertEqual(printed_pods(), ["p-0"])
+
+  def test_wait_for_workload_completion_succeeded(self):
+    """Returns True once the JobSet completed, printing the logs of its pods."""
+    printed_pods = self._printed_pods()
+    self._cluster(
+        jobset=self._jobset(
+            [("main-job", 1, 0, 1)],
+            conditions=[{"type": "Completed", "status": "True"}],
+        ),
+        jobs=[(
+            self._job("job-0", succeeded=1, conditions=["Complete"]),
+            [self._pod("p-0", phase="Succeeded")],
+        )],
+    )
+
+    self.assertTrue(self._poke(gke.wait_for_workload_completion))
+    self.assertEqual(printed_pods(), ["p-0"])
+
+  def test_wait_for_workload_completion_still_running(self):
+    """Returns False while the Jobs of the JobSet are running."""
+    self._cluster(
+        jobset=self._jobset([("main-job", 1, 1, 0)]),
+        jobs=[(self._job("job-0", ready=1), [self._pod("p-0")])],
+    )
+
+    self.assertFalse(self._poke(gke.wait_for_workload_completion))
+
+  def test_wait_for_workload_completion_restarting_jobset(self):
+    """Waits through a restart, e.g. after a node-interruption test."""
+    printed_pods = self._printed_pods()
+    _, _, batch_api = self._cluster(
+        jobset=self._jobset([("main-job", 2, 0, 0)], restarts=2),
+        jobs=[(self._job("job-0"), [self._pod("p-0", phase="Pending")])],
+    )
+
+    self.assertFalse(self._poke(gke.wait_for_workload_completion))
+    batch_api.list_namespaced_job.assert_called_once_with(
+        namespace="default",
+        label_selector=self._JOBS_SELECTOR.format(restarts=2),
+    )
+    self.assertEqual(printed_pods(), [])
+
+  def test_wait_for_workload_completion_pathways_head_succeeded(self):
+    """Returns True for Pathways once the head succeeded, before the workers."""
+    printed_pods = self._printed_pods()
+    self._cluster(
+        jobset=self._jobset([("pathways-head", 1, 0, 1), ("worker", 2, 2, 0)]),
+        jobs=[
+            (
+                self._job("head-0", succeeded=1, conditions=["Complete"]),
+                [self._pod("head-0-0", phase="Succeeded")],
+            ),
+            (self._job("worker-0", ready=1), [self._pod("worker-0-0")]),
+        ],
+    )
+
+    self.assertTrue(
+        self._poke(gke.wait_for_workload_completion, use_pathways=True)
+    )
+    self.assertEqual(printed_pods(), ["head-0-0"])
+
+  def test_wait_for_workload_completion_pathways_head_running(self):
+    """Returns False for Pathways while the head is running."""
+    self._cluster(
+        jobset=self._jobset([("pathways-head", 1, 1, 0), ("worker", 2, 2, 0)])
+    )
+
+    self.assertFalse(
+        self._poke(gke.wait_for_workload_completion, use_pathways=True)
+    )
+
+  def test_wait_for_workload_completion_failed(self):
+    """Fails once the JobSet has failed, printing the logs of Failed pods."""
+    printed_pods = self._printed_pods()
+    self._cluster(
+        jobset=self._jobset(
+            [("main-job", 2, 0, 1)],
+            conditions=[{"type": "Failed", "status": "True"}],
+        ),
+        jobs=[
+            (self._job("job-0"), [self._pod("p-0", phase="Failed")]),
+            (
+                self._job("job-1", succeeded=1),
+                [self._pod("p-1", phase="Succeeded")],
+            ),
+        ],
+    )
+
+    with self.assertRaises(AirflowFailException):
+      self._poke(gke.wait_for_workload_completion)
+    self.assertEqual(printed_pods(), ["p-0"])
+
+  def test_wait_for_workload_completion_condition_false(self):
+    """Ignores conditions whose status is not True."""
+    self._cluster(
+        jobset=self._jobset(
+            [("main-job", 1, 1, 0)],
+            conditions=[
+                {"type": "Completed", "status": "False"},
+                {"type": "Failed", "status": "False"},
+            ],
+        )
+    )
+
+    self.assertFalse(self._poke(gke.wait_for_workload_completion))
+
+  def test_wait_for_workload_completion_no_pods_jobset_completed(self):
+    """Returns True once the JobSet completed, even if its Jobs are gone."""
+    self._cluster(
+        jobset=self._jobset(
+            [("main-job", 1, 0, 1)],
+            conditions=[{"type": "Completed", "status": "True"}],
+        )
+    )
+
+    self.assertTrue(self._poke(gke.wait_for_workload_completion))
+
+  def test_wait_for_workload_completion_no_jobset(self):
+    """Returns False when the JobSet does not exist."""
+    self._cluster()
+
+    self.assertFalse(self._poke(gke.wait_for_workload_completion))
+
+  def test_wait_for_workload_completion_job_complete(self):
+    """Returns True once the Job has the Complete condition."""
+    printed_pods = self._printed_pods()
+    self._cluster(
+        job=(
+            self._job("test-workload", succeeded=1, conditions=["Complete"]),
+            [self._pod("p-0", phase="Succeeded")],
+        )
+    )
+
+    self.assertTrue(
+        self._poke(
+            gke.wait_for_workload_completion,
+            workload_kind=gke.WorkloadKind.JOB,
+        )
+    )
+    self.assertEqual(printed_pods(), ["p-0"])
+
+  def test_wait_for_workload_completion_job_failed(self):
+    """Fails once the Job has the Failed condition."""
+    printed_pods = self._printed_pods()
+    self._cluster(
+        job=(
+            self._job("test-workload", conditions=["Failed"]),
+            [self._pod("p-0", phase="Failed")],
+        )
+    )
+
+    with self.assertRaises(AirflowFailException):
+      self._poke(
+          gke.wait_for_workload_completion,
+          workload_kind=gke.WorkloadKind.JOB,
+      )
+    self.assertEqual(printed_pods(), ["p-0"])
+
+  def test_wait_for_workload_completion_retried_pod_of_job(self):
+    """Returns False while the Job retries a Failed pod."""
+    self._cluster(
+        job=(
+            self._job("test-workload", ready=1),
+            [self._pod("p-0", phase="Failed"), self._pod("p-1")],
+        )
+    )
+
+    self.assertFalse(
+        self._poke(
+            gke.wait_for_workload_completion,
+            workload_kind=gke.WorkloadKind.JOB,
+        )
+    )
 
   @mock.patch("xlml.utils.gke.get_authenticated_client")
   @mock.patch("kubernetes.client.CoreV1Api")
@@ -1727,344 +1331,247 @@ class GclusterTest(unittest.TestCase):
     mock_core_cls.assert_called_once_with(mock_auth_client)
     self.assertEqual(core_api, mock_core_cls.return_value)
 
-  def test_gke_get_workload_jobset_uses_x_k8s_io_group(self):
-    """Queries JobSet custom objects using the jobset.x-k8s.io API group."""
-    mock_custom_api = mock.MagicMock()
-    expected = {"metadata": {"name": "test-workload"}}
-    mock_custom_api.get_namespaced_custom_object.return_value = expected
+  def _jobset_status(self, jobset, use_pathways=False):
+    return gke._JobSetWorkload(gke._JobSet(jobset, []), use_pathways).status
 
-    result = gke.get_workload_jobset(
-        mock_custom_api, "test-workload", namespace="test-ns"
-    )
-    self.assertEqual(result, expected)
-    mock_custom_api.get_namespaced_custom_object.assert_called_once_with(
-        group="jobset.x-k8s.io",
-        version="v1alpha2",
-        namespace="test-ns",
-        plural="jobsets",
-        name="test-workload",
-    )
-
-  def test_gke_get_jobset_status(self):
-    """Has started, finished and failed per the Jobs and conditions."""
+  def test_gke_jobset_status(self):
+    """Has started, finished and failed per its Jobs and conditions."""
     self.assertEqual(
-        gke.get_jobset_status(
-            self._jobset([("main-job", 2, 1, 1)]), use_pathways=False
-        ),
-        gke.WorkloadStatus(started=True, finished=False, failed=False),
+        self._jobset_status(self._jobset([("main-job", 2, 1, 1)])),
+        gke._WorkloadStatus(started=True, finished=False, failed=False),
     )
     completed = self._jobset(
         [("main-job", 2, 0, 0)],
         conditions=[{"type": "Completed", "status": "True"}],
     )
-    self.assertTrue(
-        gke.get_jobset_status(completed, use_pathways=False).finished
+    self.assertEqual(
+        self._jobset_status(completed),
+        gke._WorkloadStatus(started=True, finished=True, failed=False),
     )
     failed = self._jobset(
         [("main-job", 2, 0, 0)],
         conditions=[{"type": "Failed", "status": "True"}],
     )
-    self.assertTrue(gke.get_jobset_status(failed, use_pathways=False).failed)
+    self.assertTrue(self._jobset_status(failed).failed)
 
-  def test_gke_get_jobset_status_pathways_counts_only_head(self):
-    """Judges only the Pathways head with use_pathways, not its workers."""
-    jobset = self._jobset([("pathways-head", 1, 0, 1), ("worker", 2, 0, 0)])
+  def test_gke_jobset_status_pathways_finishes_with_head(self):
+    """Finishes with the Pathways head alone, whatever its workers."""
+    jobset = self._jobset([("pathways-head", 1, 0, 1), ("worker", 2, 2, 0)])
     self.assertEqual(
-        gke.get_jobset_status(jobset, use_pathways=True),
-        gke.WorkloadStatus(started=True, finished=True, failed=False),
+        self._jobset_status(jobset, use_pathways=True),
+        gke._WorkloadStatus(started=True, finished=True, failed=False),
     )
     self.assertEqual(
-        gke.get_jobset_status(jobset, use_pathways=False),
-        gke.WorkloadStatus(started=False, finished=False, failed=False),
+        self._jobset_status(jobset, use_pathways=False),
+        gke._WorkloadStatus(started=True, finished=False, failed=False),
     )
 
-  def test_gke_list_workload_jobs(self):
-    """Lists Jobs by jobset-name label selector when workload_kind is JOBSET."""
-    mock_batch_api = mock.MagicMock()
+  def test_gke_jobset_status_pathways_starts_with_workers(self):
+    """Starts once the Pathways workers are ready too, not only the head."""
+    head_only = self._jobset([("pathways-head", 1, 1, 0), ("worker", 2, 1, 0)])
+    self.assertFalse(self._jobset_status(head_only, use_pathways=True).started)
+    all_ready = self._jobset([("pathways-head", 1, 1, 0), ("worker", 2, 2, 0)])
+    self.assertTrue(self._jobset_status(all_ready, use_pathways=True).started)
 
-    mock_job = mock.MagicMock()
-    mock_job.metadata.deletion_timestamp = None
-    mock_job_list = mock.MagicMock()
-    mock_job_list.items = [mock_job]
-    mock_batch_api.list_namespaced_job.return_value = mock_job_list
+  def test_gke_jobset_status_pathways_without_head(self):
+    """Never finishes for Pathways without a head, unless Completed."""
+    jobset = self._jobset([("main-job", 1, 0, 1)])
+    self.assertFalse(self._jobset_status(jobset, use_pathways=True).finished)
 
-    result = gke.list_workload_jobs(
-        mock_batch_api,
+  def test_gke_jobset_status_no_status(self):
+    """Has not started while the JobSet has no status yet."""
+    jobset = self._jobset([("main-job", 1, 0, 0)])
+    del jobset["status"]
+    self.assertEqual(
+        self._jobset_status(jobset),
+        gke._WorkloadStatus(started=False, finished=False, failed=False),
+    )
+
+  def test_gke_workload_read_jobs_of_first_attempt(self):
+    """Reads the Jobs of the first attempt of a JobSet without a status yet."""
+    jobset = self._jobset([("main-job", 1, 0, 0)])
+    del jobset["status"]
+    _, _, batch_api = self._cluster(jobset=jobset)
+
+    gke._Workload.read(
+        gke.get_core_api_client(),
         "test-workload",
-        use_pathways=False,
         workload_kind=gke.WorkloadKind.JOBSET,
-        namespace="test-ns",
-    )
-    self.assertEqual(result, [mock_job])
-    mock_batch_api.read_namespaced_job.assert_not_called()
-    mock_batch_api.list_namespaced_job.assert_called_once_with(
-        label_selector="jobset.sigs.k8s.io/jobset-name=test-workload",
-        namespace="test-ns",
-    )
-
-  def test_gke_list_workload_jobs_kind_job(self):
-    """Reads Job directly by name when workload_kind is JOB."""
-    mock_batch_api = mock.MagicMock()
-    mock_job = mock.MagicMock()
-    mock_job.metadata.deletion_timestamp = None
-    mock_batch_api.read_namespaced_job.return_value = mock_job
-
-    result = gke.list_workload_jobs(
-        mock_batch_api,
-        "test-workload",
         use_pathways=False,
+    )
+
+    batch_api.list_namespaced_job.assert_called_once_with(
+        namespace="default",
+        label_selector=self._JOBS_SELECTOR.format(restarts=0),
+    )
+
+  def test_gke_workload_read_without_jobs(self):
+    """Lists no pods when the JobSet has no Jobs in its current attempt."""
+    core_api, _, _ = self._cluster(jobset=self._jobset([("main-job", 1, 0, 0)]))
+
+    workload = gke._Workload.read(
+        core_api,
+        "test-workload",
+        workload_kind=gke.WorkloadKind.JOBSET,
+        use_pathways=False,
+    )
+
+    self.assertEqual(workload.jobs, [])
+    core_api.list_namespaced_pod.assert_not_called()
+
+  def test_gke_workload_read_gives_pods_to_their_jobs(self):
+    """Gives each Job the pods it runs, including a Job without pods."""
+    self._cluster(
+        jobset=self._jobset([("main-job", 3, 0, 0)]),
+        jobs=[
+            (self._job("job-2"), []),
+            (self._job("job-1"), [self._pod("p-1")]),
+            (self._job("job-0"), [self._pod("p-0"), self._pod("p-2")]),
+        ],
+    )
+
+    workload = gke._Workload.read(
+        gke.get_core_api_client(),
+        "test-workload",
+        workload_kind=gke.WorkloadKind.JOBSET,
+        use_pathways=False,
+    )
+
+    self.assertEqual(
+        [(job.name, [pod.name for pod in job.pods]) for job in workload.jobs],
+        [("job-0", ["p-0", "p-2"]), ("job-1", ["p-1"]), ("job-2", [])],
+    )
+
+  def test_gke_job_status(self):
+    """Has started, finished and failed per its pod counts and conditions."""
+
+    def status(job):
+      return gke._JobWorkload(gke._Job(job, [])).status
+
+    self.assertEqual(
+        status(self._job("j", parallelism=2, ready=1, succeeded=1)),
+        gke._WorkloadStatus(started=True, finished=False, failed=False),
+    )
+    self.assertEqual(
+        status(self._job("j", parallelism=2, ready=1)),
+        gke._WorkloadStatus(started=False, finished=False, failed=False),
+    )
+    self.assertEqual(
+        status(self._job("j", succeeded=1, conditions=["Complete"])),
+        gke._WorkloadStatus(started=True, finished=True, failed=False),
+    )
+    self.assertTrue(status(self._job("j", conditions=["Failed"])).failed)
+    # A Job that runs no pods, e.g. with parallelism 0, has not started.
+    self.assertFalse(status(self._job("j", parallelism=0)).started)
+
+  def test_gke_workload_hierarchy(self):
+    """Exposes the JobSet, its active Jobs and their pods."""
+    self._cluster(
+        jobset=self._jobset([("main-job", 2, 2, 0)]),
+        jobs=[
+            (self._job("job-0", ready=1), [self._pod("p-0")]),
+            (self._job("job-1", ready=1), [self._pod("p-1"), self._pod("p-2")]),
+        ],
+    )
+
+    workload = gke._Workload.read(
+        gke.get_core_api_client(),
+        "test-workload",
+        workload_kind=gke.WorkloadKind.JOBSET,
+        use_pathways=False,
+    )
+
+    self.assertIsInstance(workload, gke._JobSetWorkload)
+    self.assertEqual(workload.jobset.name, "test-workload")
+    self.assertEqual([job.name for job in workload.jobs], ["job-0", "job-1"])
+    self.assertEqual(
+        [pod.name for pod in workload.jobset.jobs[1].pods], ["p-1", "p-2"]
+    )
+    self.assertEqual([pod.name for pod in workload.pods], ["p-0", "p-1", "p-2"])
+
+  def test_gke_workload_of_job(self):
+    """Has no JobSet and only its Job for a Job workload."""
+    self._cluster(job=(self._job("test-workload", ready=1), [self._pod("p")]))
+
+    workload = gke._Workload.read(
+        gke.get_core_api_client(),
+        "test-workload",
         workload_kind=gke.WorkloadKind.JOB,
-        namespace="test-ns",
-    )
-    self.assertEqual(result, [mock_job])
-    mock_batch_api.read_namespaced_job.assert_called_once_with(
-        name="test-workload", namespace="test-ns"
-    )
-    mock_batch_api.list_namespaced_job.assert_not_called()
-
-  def test_gke_list_workload_jobs_excludes_deleting_jobs(self):
-    """Excludes deleting Jobs and returns the active Jobs."""
-    mock_batch_api = mock.MagicMock()
-
-    deleting_job = mock.MagicMock()
-    deleting_job.metadata.name = "test-workload-main-job-0"
-    deleting_job.metadata.deletion_timestamp = datetime.datetime(
-        2026, 3, 28, 3, 5, tzinfo=datetime.timezone.utc
+        use_pathways=False,
     )
 
-    active_job = mock.MagicMock()
-    active_job.metadata.name = "test-workload-main-job-0"
-    active_job.metadata.deletion_timestamp = None
+    self.assertIsInstance(workload, gke._JobWorkload)
+    self.assertEqual(workload.job.name, "test-workload")
+    self.assertEqual([job.name for job in workload.jobs], ["test-workload"])
+    self.assertEqual([pod.name for pod in workload.pods], ["p"])
 
-    mock_job_list = mock.MagicMock()
-    mock_job_list.items = [deleting_job, active_job]
-    mock_batch_api.list_namespaced_job.return_value = mock_job_list
+  def test_gke_workload_unsupported_kind(self):
+    """Raises ValueError for a kind of workload it cannot read."""
+    with self.assertRaises(ValueError):
+      gke._Workload.read(
+          mock.MagicMock(),
+          "test-workload",
+          workload_kind="Deployment",
+          use_pathways=False,
+      )
 
-    result = gke.list_workload_jobs(
-        mock_batch_api,
+  def test_gke_list_workload_pods(self):
+    """Lists the pods of the active Jobs of the workload."""
+    pod = self._pod("p-0")
+    self._cluster(
+        jobset=self._jobset([("main-job", 1, 1, 0)]),
+        jobs=[(self._job("job-0", ready=1), [pod])],
+    )
+
+    pods = gke.list_workload_pods(
+        gke.get_core_api_client(),
         "test-workload",
         use_pathways=False,
         workload_kind=gke.WorkloadKind.JOBSET,
-        namespace="test-ns",
     )
-    self.assertEqual(result, [active_job])
 
-  def test_gke_list_workload_jobs_use_pathways(self):
-    """Scopes Job query to pathways-head when use_pathways is True."""
-    mock_batch_api = mock.MagicMock()
+    self.assertEqual(pods.items, [pod])
 
-    head_job = mock.MagicMock()
-    head_job.metadata.name = "test-workload-pathways-head-0"
-    head_job.metadata.deletion_timestamp = None
+  def test_gke_list_workload_pods_returns_empty_without_workload(self):
+    """Returns no pods when the workload does not exist."""
+    self._cluster()
 
-    mock_job_list = mock.MagicMock()
-    mock_job_list.items = [head_job]
-    mock_batch_api.list_namespaced_job.return_value = mock_job_list
-
-    result = gke.list_workload_jobs(
-        mock_batch_api,
+    pods = gke.list_workload_pods(
+        gke.get_core_api_client(),
         "test-workload",
-        use_pathways=True,
+        use_pathways=False,
         workload_kind=gke.WorkloadKind.JOBSET,
-        namespace="test-ns",
-    )
-    self.assertEqual(result, [head_job])
-    mock_batch_api.list_namespaced_job.assert_called_once_with(
-        label_selector=(
-            "jobset.sigs.k8s.io/jobset-name=test-workload,"
-            "jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
-        ),
-        namespace="test-ns",
     )
 
-  def test_gke_list_jobset_jobs(self):
-    """Lists the Jobs of the JobSet by its UID, leaving out deleting ones."""
-    mock_batch_api = mock.MagicMock()
-    deleting_job = mock.MagicMock()
-    deleting_job.metadata.deletion_timestamp = datetime.datetime(
-        2026, 12, 15, tzinfo=datetime.timezone.utc
-    )
-    active_job = mock.MagicMock()
-    active_job.metadata.deletion_timestamp = None
-    mock_batch_api.list_namespaced_job.return_value = mock.MagicMock(
-        items=[deleting_job, active_job]
-    )
+    self.assertEqual(pods.items, [])
 
-    jobs = gke.list_jobset_jobs(
-        mock_batch_api, self._jobset([]), use_pathways=False
-    )
-
-    self.assertEqual(jobs, [active_job])
-    mock_batch_api.list_namespaced_job.assert_called_once_with(
-        namespace="default",
-        label_selector="jobset.sigs.k8s.io/jobset-uid=test-workload-uid",
-    )
-
-  def test_gke_list_jobset_jobs_use_pathways(self):
-    """Lists only the Jobs of the Pathways head when use_pathways is True."""
-    mock_batch_api = mock.MagicMock()
-    mock_batch_api.list_namespaced_job.return_value = mock.MagicMock(items=[])
-
-    gke.list_jobset_jobs(mock_batch_api, self._jobset([]), use_pathways=True)
-
-    mock_batch_api.list_namespaced_job.assert_called_once_with(
-        namespace="default",
-        label_selector=(
-            "jobset.sigs.k8s.io/jobset-uid=test-workload-uid,"
-            "jobset.sigs.k8s.io/replicatedjob-name=pathways-head"
-        ),
-    )
-
-  def test_gke_get_job_status_no_jobs(self):
-    """Returns None when there are no Jobs to judge."""
-    self.assertIsNone(gke.get_job_status([]))
-
-  def test_gke_get_job_status_started(self):
-    """Has started once each Job has all its pods ready or succeeded."""
-    status = gke.get_job_status(
-        [self._job(2, ready=2), self._job(2, ready=1, succeeded=1)]
-    )
-    self.assertEqual(
-        status, gke.WorkloadStatus(started=True, finished=False, failed=False)
-    )
-
-  def test_gke_get_job_status_one_not_started(self):
-    """Has not started while one Job still has a pod that is not ready."""
-    status = gke.get_job_status([self._job(2, ready=2), self._job(2, ready=1)])
-    self.assertFalse(status.started)
-
-  def test_gke_get_job_status_finished_and_failed(self):
-    """Has finished once all Jobs are complete, and failed once any failed."""
-    complete = self._job(1, succeeded=1, conditions=["Complete"])
-    self.assertTrue(gke.get_job_status([complete, complete]).finished)
-
-    status = gke.get_job_status([complete, self._job(1, conditions=["Failed"])])
-    self.assertEqual(
-        status, gke.WorkloadStatus(started=False, finished=False, failed=True)
-    )
-
-  def test_gke_list_workload_pods_from_latest_job(self):
-    """Lists pods belonging to all active Jobs by job-name."""
-    mock_core_api = mock.MagicMock()
-    mock_batch_api = mock.MagicMock()
-
-    mock_job0 = mock.MagicMock()
-    mock_job0.metadata.name = "test-workload-slice-job-0"
-    mock_job0.metadata.deletion_timestamp = None
-    mock_job1 = mock.MagicMock()
-    mock_job1.metadata.name = "test-workload-slice-job-1"
-    mock_job1.metadata.deletion_timestamp = None
-    mock_job_list = mock.MagicMock()
-    mock_job_list.items = [mock_job0, mock_job1]
-    mock_batch_api.list_namespaced_job.return_value = mock_job_list
-
-    matched_pods = mock.MagicMock()
-    matched_pods.items = [mock.MagicMock()]
-    mock_core_api.list_namespaced_pod.return_value = matched_pods
-
-    with mock.patch.object(
-        kubernetes.client, "BatchV1Api", return_value=mock_batch_api
-    ):
-      result = gke.list_workload_pods(
-          mock_core_api,
-          "test-workload",
-          use_pathways=False,
-          workload_kind=gke.WorkloadKind.JOBSET,
-          namespace="test-ns",
-      )
-    self.assertEqual(result, matched_pods)
-    mock_core_api.list_namespaced_pod.assert_called_once_with(
-        namespace="test-ns",
-        label_selector=(
-            "job-name in (test-workload-slice-job-0,test-workload-slice-job-1)"
-        ),
-    )
-
-  def test_gke_list_workload_pods_returns_empty_when_no_job(self):
-    """Returns empty V1PodList when no active Job exists for the workload."""
-    mock_core_api = mock.MagicMock()
-    mock_batch_api = mock.MagicMock()
-    mock_job_list = mock.MagicMock()
-    mock_job_list.items = []
-    mock_batch_api.list_namespaced_job.return_value = mock_job_list
-
-    with mock.patch.object(
-        kubernetes.client, "BatchV1Api", return_value=mock_batch_api
-    ):
-      result = gke.list_workload_pods(
-          mock_core_api,
-          "test-workload",
-          use_pathways=False,
-          workload_kind=gke.WorkloadKind.JOBSET,
-          namespace="test-ns",
-      )
-    self.assertEqual(result.items, [])
-    mock_core_api.list_namespaced_pod.assert_not_called()
-
-  def test_gke_get_pods_status_no_pods(self):
-    """Returns None when there are no pods to judge but the deleted ones."""
-    self.assertIsNone(gke.get_pods_status(mock.MagicMock(items=[])))
-
-    deleting_pod = self._start_pod(
-        "test-workload-0",
-        deletion_timestamp=datetime.datetime(
-            2026, 12, 15, tzinfo=datetime.timezone.utc
-        ),
-    )
-    self.assertIsNone(gke.get_pods_status(mock.MagicMock(items=[deleting_pod])))
-
-  def test_gke_get_pods_status_started(self):
-    """Has started once all pods are Running or Succeeded."""
-    pods = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-0"),
-            self._start_pod("test-workload-1", phase="Succeeded"),
-        ]
-    )
-    self.assertEqual(
-        gke.get_pods_status(pods),
-        gke.WorkloadStatus(started=True, finished=False, failed=False),
-    )
-
-  def test_gke_get_pods_status_pending(self):
-    """Has not started while a pod is Pending."""
-    pods = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-0"),
-            self._start_pod("test-workload-1", phase="Pending"),
-        ]
-    )
-    self.assertFalse(gke.get_pods_status(pods).started)
-
-  def test_gke_get_pods_status_leaves_out_failed_and_deleted_pods(self):
-    """Judges started and finished without the Failed and deleted pods."""
-    pods = mock.MagicMock(
-        items=[
-            self._start_pod("test-workload-0", phase="Failed"),
-            self._start_pod("test-workload-1", phase="Succeeded"),
-            self._start_pod(
-                "test-workload-2",
-                phase="Pending",
-                deletion_timestamp=datetime.datetime(
-                    2026, 12, 15, tzinfo=datetime.timezone.utc
-                ),
+  def test_gke_pod_log_status(self):
+    """Logs why the pod is not scheduled and the state of its containers."""
+    pod = self._unscheduled_pod("p-0")
+    pod.status.container_statuses = [
+        kubernetes.client.V1ContainerStatus(
+            name="main",
+            image="image",
+            image_id="",
+            ready=False,
+            restart_count=1,
+            state=kubernetes.client.V1ContainerState(
+                waiting=kubernetes.client.V1ContainerStateWaiting(
+                    reason="CrashLoopBackOff", message="back-off"
+                )
             ),
-        ]
-    )
-    self.assertEqual(
-        gke.get_pods_status(pods),
-        gke.WorkloadStatus(started=True, finished=True, failed=True),
-    )
+        )
+    ]
 
-    only_failed = mock.MagicMock(
-        items=[self._start_pod("test-workload-0", phase="Failed")]
-    )
-    self.assertEqual(
-        gke.get_pods_status(only_failed),
-        gke.WorkloadStatus(started=False, finished=False, failed=True),
-    )
+    with self.assertLogs(level="INFO") as logs:
+      gke._Pod(pod).log_status()
 
-  def test_gke_print_pod_logs_all_containers(self):
+    output = "\n".join(logs.output)
+    self.assertIn("Pod p-0: Pending", output)
+    self.assertIn("Insufficient google.com/tpu", output)
+    self.assertIn("CrashLoopBackOff", output)
+
+  def test_gke_pod_print_logs_all_containers(self):
     """Streams and decodes logs of every container of the pod."""
     mock_core_api = mock.MagicMock()
     responses = []
@@ -2073,170 +1580,66 @@ class GclusterTest(unittest.TestCase):
       response.__iter__.return_value = iter([b"line 1\n", b"line 2\n"])
       responses.append(response)
     mock_core_api.read_namespaced_pod_log.side_effect = responses
-
-    mock_pod = mock.MagicMock()
-    mock_pod.metadata.name = "test-workload-0"
-    mock_pod.metadata.namespace = "test-ns"
-    main_container = mock.MagicMock()
-    main_container.name = "main"
-    sidecar_container = mock.MagicMock()
-    sidecar_container.name = "sidecar"
-    mock_pod.spec.containers = [main_container, sidecar_container]
+    pod = self._pod("test-workload-0")
+    pod.metadata.namespace = "test-ns"
+    pod.spec.containers = [
+        kubernetes.client.V1Container(name="main"),
+        kubernetes.client.V1Container(name="sidecar"),
+    ]
 
     with self.assertLogs(level="INFO") as logs:
-      gke.print_pod_logs(mock_core_api, mock_pod)
+      gke._Pod(pod).print_logs(mock_core_api)
 
     self.assertEqual(mock_core_api.read_namespaced_pod_log.call_count, 2)
-    mock_core_api.read_namespaced_pod_log.assert_any_call(
-        name="test-workload-0",
-        namespace="test-ns",
-        container="main",
-        _preload_content=False,
-    )
-    mock_core_api.read_namespaced_pod_log.assert_any_call(
-        name="test-workload-0",
-        namespace="test-ns",
-        container="sidecar",
-        _preload_content=False,
-    )
+    for container in ("main", "sidecar"):
+      mock_core_api.read_namespaced_pod_log.assert_any_call(
+          name="test-workload-0",
+          namespace="test-ns",
+          container=container,
+          _preload_content=False,
+      )
     for response in responses:
       response.release_conn.assert_called_once()
     self.assertIn("line 1", "\n".join(logs.output))
 
-  def test_gke_print_pod_logs_without_container_spec(self):
-    """Skips log fetching when the pod has no container spec."""
+  def test_gke_pod_print_logs_without_container_spec(self):
+    """Warns and skips when the pod has no container spec."""
     mock_core_api = mock.MagicMock()
-    mock_pod = mock.MagicMock()
-    mock_pod.metadata.name = "test-workload-0"
-    mock_pod.spec = None
+    pod = self._pod("test-workload-0")
+    pod.spec = None
 
     with self.assertLogs(level="WARNING"):
-      gke.print_pod_logs(mock_core_api, mock_pod)
-
+      gke._Pod(pod).print_logs(mock_core_api)
     mock_core_api.read_namespaced_pod_log.assert_not_called()
 
-  def test_gke_print_container_logs_api_exception(self):
-    """Logs a warning instead of raising when the log API call fails."""
+  def test_gke_pod_print_logs_api_exception(self):
+    """Logs a warning instead of raising when the logs cannot be read."""
     mock_core_api = mock.MagicMock()
     mock_core_api.read_namespaced_pod_log.side_effect = (
-        kubernetes.client.exceptions.ApiException(status=404)
+        kubernetes.client.exceptions.ApiException(status=500)
     )
 
     with self.assertLogs(level="WARNING") as logs:
-      gke.print_container_logs(
-          mock_core_api,
-          namespace="test-ns",
-          pod_name="test-workload-0",
-          container_name="main",
-      )
+      gke._Pod(self._pod("test-workload-0")).print_logs(mock_core_api)
 
     self.assertIn("Could not retrieve logs", "\n".join(logs.output))
 
-  def test_gke_print_container_logs_interrupted_stream(self):
-    """Releases the connection when the log stream breaks midway."""
+  def test_gke_pod_print_logs_interrupted_stream(self):
+    """Logs a warning and releases the connection when the stream breaks."""
     mock_core_api = mock.MagicMock()
     mock_response = mock.MagicMock()
     mock_response.__iter__.side_effect = urllib3.exceptions.ProtocolError(
-        "connection broken"
+        "broken"
     )
     mock_core_api.read_namespaced_pod_log.return_value = mock_response
 
     with self.assertLogs(level="WARNING") as logs:
-      gke.print_container_logs(
-          mock_core_api,
-          namespace="test-ns",
-          pod_name="test-workload-0",
-          container_name="main",
-      )
+      gke._Pod(self._pod("test-workload-0")).print_logs(mock_core_api)
 
     self.assertIn("was interrupted", "\n".join(logs.output))
     mock_response.release_conn.assert_called_once()
 
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.list_jobset_jobs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  def test_gke_read_workload_jobset(
-      self,
-      mock_get_jobset,
-      mock_list_jobset_jobs,
-      mock_list_workload_jobs,
-      mock_list_pods,
-  ):
-    """Reads the JobSet, then its Jobs, then their pods, and judges each."""
-    jobset = self._jobset([("main-job", 1, 1, 0)])
-    jobs = [self._job(1, ready=1)]
-    pods = mock.MagicMock(items=[self._start_pod("test-workload-main-job-0-0")])
-    mock_get_jobset.return_value = jobset
-    mock_list_jobset_jobs.return_value = jobs
-    mock_list_pods.return_value = pods
-    mock_core_api = mock.MagicMock()
-
-    result = gke.read_workload(
-        mock_core_api,
-        "test-workload",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-
-    started = gke.WorkloadStatus(started=True, finished=False, failed=False)
-    self.assertEqual(result, (started, started, started, pods))
-    mock_list_jobset_jobs.assert_called_once_with(mock.ANY, jobset, False)
-    mock_list_pods.assert_called_once_with(
-        mock_core_api, jobs, namespace="default"
-    )
-    mock_list_workload_jobs.assert_not_called()
-
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.list_jobset_jobs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  def test_gke_read_workload_no_jobset(
-      self, mock_get_jobset, mock_list_jobset_jobs, mock_list_pods
-  ):
-    """Reads no Jobs or pods when the JobSet does not exist."""
-    mock_get_jobset.return_value = None
-    mock_list_pods.return_value = mock.MagicMock(items=[])
-
-    result = gke.read_workload(
-        mock.MagicMock(),
-        "test-workload",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOBSET,
-    )
-
-    self.assertEqual(result[:3], (None, None, None))
-    mock_list_jobset_jobs.assert_not_called()
-
-  @mock.patch("xlml.utils.gke.list_job_pods")
-  @mock.patch("xlml.utils.gke.list_workload_jobs")
-  @mock.patch("xlml.utils.gke.get_workload_jobset")
-  def test_gke_read_workload_job(
-      self, mock_get_jobset, mock_list_workload_jobs, mock_list_pods
-  ):
-    """Reads the Job of a Job workload by its name, and no JobSet."""
-    mock_list_workload_jobs.return_value = [self._job(1, ready=1)]
-    mock_list_pods.return_value = mock.MagicMock(
-        items=[self._start_pod("test-workload-0")]
-    )
-
-    jobset_status, job_status, pods_status, _ = gke.read_workload(
-        mock.MagicMock(),
-        "test-workload",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-    )
-
-    self.assertIsNone(jobset_status)
-    self.assertTrue(job_status.started)
-    self.assertTrue(pods_status.started)
-    mock_get_jobset.assert_not_called()
-    mock_list_workload_jobs.assert_called_once_with(
-        mock.ANY,
-        "test-workload",
-        use_pathways=False,
-        workload_kind=gke.WorkloadKind.JOB,
-        namespace="default",
-    )
+  # pylint: enable=protected-access
 
   def test_gke_extract_numbers_xpk_and_gcluster_pod_names(self):
     """Parses slice and pod index from both XPK and gcluster pod names."""
