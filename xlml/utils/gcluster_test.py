@@ -295,6 +295,71 @@ class GclusterTest(unittest.TestCase):
         ]
         self.assertEqual(compute_and_topology, expected)
 
+  @mock.patch("tempfile.TemporaryDirectory")
+  @mock.patch("xlml.utils.composer.log_metadata_for_xlml_dashboard")
+  @mock.patch("xlml.utils.gcluster.SubprocessHook")
+  def test_run_workload_v6e_topology_override(
+      self, mock_hook_cls, mock_log_meta, mock_tempdir
+  ):
+    """Requests a multi-host v6e-8 slice only when a topology is given."""
+    del mock_log_meta
+    mock_tempdir.return_value.__enter__.return_value = "/tmp/mock_gcluster_dir"
+    mock_hook = mock.MagicMock()
+    mock_result = mock.MagicMock()
+    mock_result.exit_code = 0
+    mock_hook.run_command.return_value = mock_result
+    mock_hook_cls.return_value = mock_hook
+
+    for topology, expected in (
+        ("2x4", ["--compute-type=ct6e-standard-4t", "--topology=2x4"]),
+        (None, ["--compute-type=v6e-8"]),
+    ):
+      with self.subTest(topology=topology):
+        mock_hook.run_command.reset_mock()
+        gcluster.run_workload.function(
+            task_id="run_workload",
+            cluster_project="test-project",
+            zone="asia-south1",
+            cluster_name="test-cluster",
+            benchmark_id="test-bench",
+            workload_id="test-workload-12345",
+            gcs_path="gs://test-bucket/output",
+            docker_image="us-docker.pkg.dev/img:latest",
+            accelerator_type="v6e-8",
+            run_cmds="bash run.sh",
+            topology=topology,
+        )
+        submit_cmd = mock_hook.run_command.call_args_list[4][0][0]
+        compute_and_topology = [
+            arg
+            for arg in submit_cmd
+            if arg.startswith(("--compute-type=", "--topology="))
+        ]
+        self.assertEqual(compute_and_topology, expected)
+
+  @mock.patch("xlml.utils.composer.log_metadata_for_xlml_dashboard")
+  @mock.patch("xlml.utils.gcluster.SubprocessHook")
+  def test_run_workload_topology_rejects_non_v6e(
+      self, mock_hook_cls, mock_log_meta
+  ):
+    """Rejects a topology for a non-v6e slice before running any command."""
+    with self.assertRaisesRegex(ValueError, "v5p-8"):
+      gcluster.run_workload.function(
+          task_id="run_workload",
+          cluster_project="test-project",
+          zone="europe-west4",
+          cluster_name="test-cluster",
+          benchmark_id="test-bench",
+          workload_id="test-workload-12345",
+          gcs_path="gs://test-bucket/output",
+          docker_image="us-docker.pkg.dev/img:latest",
+          accelerator_type="v5p-8",
+          run_cmds="bash run.sh",
+          topology="2x2x1",
+      )
+    mock_log_meta.assert_not_called()
+    mock_hook_cls.assert_not_called()
+
   @mock.patch("xlml.utils.composer.log_metadata_for_xlml_dashboard")
   @mock.patch("xlml.utils.gcluster.SubprocessHook")
   def test_run_workload_gpu_and_mtc_and_restarts(

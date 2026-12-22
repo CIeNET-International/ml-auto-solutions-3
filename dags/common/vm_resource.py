@@ -96,6 +96,7 @@ class Region(enum.Enum):
   US_EAST5 = "us-east5"
   EUROPE_WEST4 = "europe-west4"
   SOUTHAMERICA_WEST1 = "southamerica-west1"
+  ASIA_SOUTH1 = "asia-south1"
 
 
 class Zone(enum.Enum):
@@ -271,6 +272,17 @@ class GkeClusters:
       project=Project.CLOUD_TPU_MULTIPOD_DEV.value,
       zone=Zone.EUROPE_WEST4_B.value,
   )
+  # The cluster is regional, and gcluster passes `zone` to
+  # `get-credentials --location`, so gcluster callers use this regional entry.
+  # TPU_V5P_8_CLUSTER_V2 keeps the zone for its XPK callers.
+  TPU_V5P_8_CLUSTER_V2_REGIONAL = GkeClusterConfig(
+      name="auto-v5p-8-bodaborg",
+      device_version=TpuVersion.V5P,
+      core_count=8,
+      project=Project.CLOUD_TPU_MULTIPOD_DEV.value,
+      zone=Region.EUROPE_WEST4.value,
+      queue="multislice-queue",
+  )
   # XPK/AXLearn-only alias for bodaborg-v5p-nap. Keeps a zone in `zone`
   # because the xpk CLI expects one for regional clusters. gcluster callers
   # must use TPU_V5P_BODABORG_NAP_CLUSTER.override(core_count=128).
@@ -308,12 +320,15 @@ class GkeClusters:
       project=Project.TPU_PROD_ENV_MULTIPOD.value,
       zone=Zone.EUROPE_WEST4_B.value,
   )
+  # Regional. Each v6e-8 node pool is two ct6e-standard-4t hosts in 2x4, so
+  # gcluster callers pass topology="2x4" (see `gcluster.run_workload`).
   TPU_V6E_8_CLUSTER = GkeClusterConfig(
       name="bodaborg-v6e-8-yucmhab-c",
       device_version=TpuVersion.TRILLIUM,
       core_count=8,
       project=Project.TPU_PROD_ENV_ONE_VM.value,
-      zone=Zone.US_EAST5_B.value,
+      zone=Region.ASIA_SOUTH1.value,
+      queue="multislice-queue",
   )
   TPU_V6E_256_MLPERF_CLUSTER = GkeClusterConfig(
       name="bodaborg-v6e-256-lcscld-c",
@@ -321,6 +336,15 @@ class GkeClusters:
       core_count=256,
       project=Project.TPU_PROD_ENV_ONE_VM.value,
       zone=Zone.SOUTHAMERICA_WEST1_A.value,
+  )
+  # Regional entry for gcluster callers; see TPU_V5P_8_CLUSTER_V2_REGIONAL.
+  TPU_V6E_256_MLPERF_CLUSTER_REGIONAL = GkeClusterConfig(
+      name="bodaborg-v6e-256-lcscld-c",
+      device_version=TpuVersion.TRILLIUM,
+      core_count=256,
+      project=Project.TPU_PROD_ENV_ONE_VM.value,
+      zone=Region.SOUTHAMERICA_WEST1.value,
+      queue="multislice-queue",
   )
   TPU_V6E_16_IN_MEM_CLUSTER = GkeClusterConfig(
       name="in-mem-airflow-v6e-16",

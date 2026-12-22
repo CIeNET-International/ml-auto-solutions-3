@@ -396,6 +396,9 @@ class GclusterRunnerConfig(RunnerConfig):
   # Render the JobSet with gcluster and create it with kubectl, skipping
   # gcluster's cluster validation (see `gcluster.run_workload`).
   apply_with_kubectl: bool = False
+  # Multi-host v6e topology for a slice size that is otherwise requested as
+  # one host (see `gcluster.run_workload`).
+  topology: str | None = None
   workload_kind: gke.WorkloadKind = gke.WorkloadKind.JOBSET
 
 
@@ -635,6 +638,7 @@ class GclusterRunner(Runner):
           queue=self.configs.queue,
           gke_scheduler=self.configs.gke_scheduler,
           apply_with_kubectl=self.configs.apply_with_kubectl,
+          topology=self.configs.topology,
           secret_env=self.configs.task_test_config.secret_env,
       )
       wait_for_workload_start = gke.wait_for_workload_start.override(
