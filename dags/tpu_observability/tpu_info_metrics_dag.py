@@ -51,7 +51,6 @@ from dags.tpu_observability.utils import tpu_info_util as tpu_info
 from dags.tpu_observability.utils.jobset_util import Workload
 from dags.tpu_observability.utils.node_pool_util import Info
 from dags.tpu_observability.utils.jobset_util import Workload
-from dags.tpu_observability.utils.tpu_info_util import parse_tpu_info_output
 from dags.common.task_group_with_timeout import TaskGroupWithTimeout
 from dags.common.scheduling_helper.scheduling_helper import SchedulingHelper, get_dag_timeout
 from xlml.utils.time_util import TimeUtil
@@ -138,10 +137,11 @@ def verify_metric_for_all_pods(
 
   results = []
   failed_pods = []
+  metric_name = metric_strategy.tpu_info_metric_name
   for pod_name in pod_names:
     logging.info(
         "Fetching tpu-info metric '%s' for pod: %s...",
-        metric_strategy.tpu_info_metric_name,
+        metric_name,
         pod_name,
     )
 
@@ -156,13 +156,13 @@ def verify_metric_for_all_pods(
             (
                 f"kubectl --kubeconfig={kube_dir} "
                 f"exec {pod_name} -n {jobset_config.namespace} "
-                f"-- tpu-info --metric {metric_strategy.tpu_info_metric_name}"
+                f"-- {tpu_info.query_command([metric_name])}"
             ),
         ])
 
         output = subprocess.run_exec(cmd=cmd, env=env)
 
-      tpu_info_output = parse_tpu_info_output(output)
+      tpu_info_rows = tpu_info.parse_query(output, [metric_name])[metric_name]
 
       logging.info(
           "Verifying metric '%s' for pod: %s...",
@@ -184,7 +184,7 @@ def verify_metric_for_all_pods(
       monitoring_values = metric_strategy.parse_from_monitoring(
           time_series_data
       )
-      cmd_values = metric_strategy.parse_from_tpu_info(tpu_info_output)
+      cmd_values = metric_strategy.parse_from_tpu_info(tpu_info_rows)
 
       tolerance_for_metric = metric_strategy.tolerance_percent
       logging.info(
@@ -281,7 +281,8 @@ with models.DAG(
     ),
     doc_md="""
       # Data Validation DAG
-      # This DAG verifies the data value of the tables in the tpu-info output.
+      # This DAG verifies the data value of the metrics in the tpu-info JSON
+      # output.
 
       ### Description
       This DAG automates the cross-validation of TPU performance data. It
@@ -302,12 +303,12 @@ with models.DAG(
       The DAG begins by creating temporary GKE TPU node pools for the test.
       Once the node pools are running, it schedules a Kubernetes JobSet and
       waits for the pods to become active. It then executes the tpu-info
-      command within these pods to capture the raw text output. This output is
-      parsed into structured tables, performs a point-by-point comparison
-      between the two data sources. A task is marked as successful only if the
-      values fall within a predefined **tolerance percentage**. the DAG cleans
-      up all created resources, including the JobSet and the temporary node
-      pools.
+      command within these pods to read each metric as JSON
+      (`tpu-info query --format json`), and performs a point-by-point
+      comparison with the data in Cloud Monitoring. A task is marked as
+      successful only if the values fall within a predefined **tolerance
+      percentage**. the DAG cleans up all created resources, including the
+      JobSet and the temporary node pools.
     """,
 ) as dag:
   for machine in MachineConfigMap:
