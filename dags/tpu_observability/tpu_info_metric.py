@@ -15,7 +15,6 @@
 
 import enum
 import logging
-import re
 import textwrap
 from abc import ABC, abstractmethod
 from typing import Any
@@ -70,17 +69,15 @@ class BaseMetricStrategy(ABC):
     pass
 
   @abstractmethod
-  def parse_from_tpu_info(
-      self, tpu_info_metric_output: list[tpu_info.Table]
-  ) -> list[float]:
-    """Parses percentile values from the output table of the tpu-info tool.
+  def parse_from_tpu_info(self, rows: tpu_info.MetricRows) -> list[float]:
+    """Parses the values to compare from the JSON rows tpu-info reports.
 
     Args:
-      tpu_info_metric_output: A list of tables from the tpu-info command output.
+      rows: The rows of `tpu_info_metric_name` in the output of `tpu-info
+        query --format json`.
 
     Returns:
-      A list of float values representing the parsed percentiles, ordered by
-      buffer size and then by percentile.
+      The values in the same order as `parse_from_monitoring` returns them.
     """
     pass
 
@@ -91,8 +88,12 @@ class _BaseSimplePointStrategy(BaseMetricStrategy):
   This abstract base class encapsulates the common logic for processing metrics
   that consist of scalar values (int64 or double). It handles iterating through
   time series, extracting the value from the first point, type checking,
-  and formatting the final output.
+  and formatting the final output. On the tpu-info side, each row of the metric
+  holds one value under `_tpu_info_value_key`, identified by `_tpu_info_id_key`.
   """
+
+  _tpu_info_id_key: str
+  _tpu_info_value_key: str
 
   def _process_value(self, raw_value: int | float) -> float:
     """(Optional) Processes the extracted raw value.
@@ -183,6 +184,24 @@ class _BaseSimplePointStrategy(BaseMetricStrategy):
         )
     ]
 
+  def parse_from_tpu_info(self, rows: tpu_info.MetricRows) -> list[float]:
+    """Parses one value per device or core from the tpu-info JSON rows.
+
+    The values are read from `_tpu_info_value_key`, ordered by
+    `_tpu_info_id_key`, and go through `_process_value` and the 2-decimal
+    rounding the same way as the values from Cloud Monitoring.
+
+    Args:
+      rows: The rows of `tpu_info_metric_name` reported by tpu-info.
+
+    Returns:
+      The processed values, ordered by device or core ID.
+    """
+    return [
+        round(self._process_value(row[self._tpu_info_value_key]), 2)
+        for row in sorted(rows, key=lambda row: row[self._tpu_info_id_key])
+    ]
+
 
 class _BaseDistributionStrategy(BaseMetricStrategy):
   """Base strategy for parsing distribution (histogram) data and calculating
@@ -190,13 +209,13 @@ class _BaseDistributionStrategy(BaseMetricStrategy):
 
   This abstract base class handles the common logic for processing metrics
   represented as distributions in Cloud Monitoring. It calculates specific
-  percentiles (e.g., P50, P99) from the raw histogram data and parses
-  corresponding percentile values from `tpu-info` command output tables.
+  percentiles (e.g., P50, P99) from the raw histogram data and reads the
+  corresponding percentile values from the tpu-info JSON output, where each row
+  holds the percentiles (p50, p90, p95, p999) of one transfer size.
   """
 
   _monitoring_group_by_label: str
-  _tpu_info_table_name: str
-  _tpu_info_group_by_key: str
+  _tpu_info_group_by_key = "transfer_size"
   percentiles_to_check = list(_Percentiles)
   uses_mql = True
 
@@ -284,53 +303,28 @@ class _BaseDistributionStrategy(BaseMetricStrategy):
 
     return monitoring_values
 
-  def parse_from_tpu_info(
-      self, tpu_info_metric_output: list[tpu_info.Table]
-  ) -> list[float]:
-    """Parses pre-calculated percentile values from `tpu-info` output tables.
-
-    This method locates the specific table (defined in subclasses) in the
-    `tpu-info` output and extracts values for the requested percentiles.
-    It handles parsing numeric values from string cells (e.g., "123.45 us")
-    and mapping specific column names (like "P999" for P99.9).
+  def parse_from_tpu_info(self, rows: tpu_info.MetricRows) -> list[float]:
+    """Parses the pre-calculated percentile values from the tpu-info JSON rows.
 
     Args:
-      tpu_info_metric_output: A list of parsed Table objects from the `tpu-info`
-      command.
+      rows: The rows of `tpu_info_metric_name` reported by tpu-info.
 
     Returns:
-      A flattened list of percentile values (floats) extracted from the table.
-      The list is ordered first by the sorted group key, and then by the sorted
-      percentiles for each group.
+      A flattened list of percentile values (floats, rounded to 2 decimal
+      places). The list is ordered first by the sorted group key, and then by
+      the sorted percentiles for each group.
     """
-    parsed_values_by_group: dict[str, dict[float, float]] = {}
-    table_name = self._tpu_info_table_name
-    group_key = self._tpu_info_group_by_key
+    rows_by_group = {
+        row[self._tpu_info_group_by_key]: row
+        for row in rows
+        if row.get(self._tpu_info_group_by_key)
+    }
 
-    for metric_table in tpu_info_metric_output:
-      if metric_table.name == table_name:
-        for row_dict in metric_table.body:
-          group_value = row_dict.get(group_key)
-          if not group_value:
-            continue
-
-          parsed_values_by_group[group_value] = {}
-          for p in self.percentiles_to_check:
-            # Use Enum name as key (e.g. "P999")
-            value_str = row_dict.get(p.name, "")
-
-            match = re.search(r"([\d\.]+)", value_str)
-            if match:
-              parsed_values_by_group[group_value][p.name] = float(
-                  match.group(1)
-              )
-
-    tpu_info_data_values = []
-    for group_value in sorted(parsed_values_by_group.keys()):
-      for p in self.percentiles_to_check:
-        tpu_info_data_values.append(parsed_values_by_group[group_value][p.name])
-
-    return tpu_info_data_values
+    return [
+        round(float(rows_by_group[group_value][p.name.lower()]), 2)
+        for group_value in sorted(rows_by_group.keys())
+        for p in self.percentiles_to_check
+    ]
 
 
 class MemoryUsedStrategy(_BaseSimplePointStrategy):
@@ -341,27 +335,11 @@ class MemoryUsedStrategy(_BaseSimplePointStrategy):
   dag_id_suffix = "memory_used"
   tolerance_percent = 1.0
   _monitoring_value_type_key = "int64_value"
+  _tpu_info_id_key = "device_id"
+  _tpu_info_value_key = "memory_usage"
 
   def _process_value(self, raw_value: Any) -> float:
     return raw_value / (1024**3)
-
-  def parse_from_tpu_info(
-      self, tpu_info_metric_output: list[tpu_info.Table]
-  ) -> list[float]:
-    tpu_info_data_values = []
-    for metric_table in tpu_info_metric_output:
-      if metric_table.name == "TPU HBM Usage":
-        for row_dict in metric_table.body:
-          hbm_value = row_dict["HBM Usage (GiB)"]
-          # Parses HBM usage from "USED.XX GiB / TOTAL.XX GiB".
-          # Group 1 captures the USED memory value.
-          # Group 2 captures the TOTAL memory value.
-          match = re.search(
-              r"(\d+\.\d+)\s*GiB\s*\/\s*(\d+\.\d+)\s*GiB", hbm_value
-          )
-          if match:
-            tpu_info_data_values.append(float(match.group(1)))
-    return tpu_info_data_values
 
 
 class MemoryTotalStrategy(_BaseSimplePointStrategy):
@@ -372,28 +350,11 @@ class MemoryTotalStrategy(_BaseSimplePointStrategy):
   dag_id_suffix = "memory_total"
   tolerance_percent = 0.0
   _monitoring_value_type_key = "int64_value"
+  _tpu_info_id_key = "device_id"
+  _tpu_info_value_key = "total_memory"
 
   def _process_value(self, raw_value: Any) -> float:
     return raw_value / (1024**3)
-
-  def parse_from_tpu_info(
-      self, tpu_info_metric_output: list[tpu_info.Table]
-  ) -> list[float]:
-    tpu_info_data_values = []
-    for metric_table in tpu_info_metric_output:
-      if metric_table.name == "TPU HBM Usage":
-        for row_dict in metric_table.body:
-          hbm_value = row_dict["HBM Usage (GiB)"]
-          # Regex to parse the HBM usage string format:
-          # "USED.XX GiB / TOTAL.XX GiB".
-          # Group 1 captures the USED memory value.
-          # Group 2 captures the TOTAL memory value.
-          match = re.search(
-              r"(\d+\.\d+)\s*GiB\s*\/\s*(\d+\.\d+)\s*GiB", hbm_value
-          )
-          if match:
-            tpu_info_data_values.append(float(match.group(2)))
-    return tpu_info_data_values
 
 
 class DutyCycleStrategy(_BaseSimplePointStrategy):
@@ -404,19 +365,8 @@ class DutyCycleStrategy(_BaseSimplePointStrategy):
   dag_id_suffix = "duty_cycle"
   tolerance_percent = 1.0
   _monitoring_value_type_key = "int64_value"
-
-  def parse_from_tpu_info(
-      self, tpu_info_metric_output: list[tpu_info.Table]
-  ) -> list[float]:
-    tpu_info_data_values = []
-    for metric_table in tpu_info_metric_output:
-      if metric_table.name == "TPU Duty Cycle":
-        for row_dict in metric_table.body:
-          dutycycle_value = row_dict["Duty Cycle (%)"]
-          match = re.search(r"(\d+\.\d+)%", dutycycle_value)
-          if match:
-            tpu_info_data_values.append(float(match.group(1)))
-    return tpu_info_data_values
+  _tpu_info_id_key = "device_id"
+  _tpu_info_value_key = "duty_cycle_pct"
 
 
 class TensorcoreUtilizationStrategy(_BaseSimplePointStrategy):
@@ -427,17 +377,8 @@ class TensorcoreUtilizationStrategy(_BaseSimplePointStrategy):
   dag_id_suffix = "tensorcore_utilization"
   tolerance_percent = 15.0
   _monitoring_value_type_key = "double_value"
-
-  def parse_from_tpu_info(
-      self, tpu_info_metric_output: list[tpu_info.Table]
-  ) -> list[float]:
-    tpu_info_data_values = []
-    for metric_table in tpu_info_metric_output:
-      if metric_table.name == "TensorCore Utilization":
-        for row_dict in metric_table.body:
-          tcu_value = row_dict["TensorCore Utilization"].replace("%", "")
-          tpu_info_data_values.append(float(tcu_value))
-    return tpu_info_data_values
+  _tpu_info_id_key = "core_id"
+  _tpu_info_value_key = "utilization"
 
 
 class BufferTransferLatencyStrategy(_BaseDistributionStrategy):
@@ -450,8 +391,6 @@ class BufferTransferLatencyStrategy(_BaseDistributionStrategy):
   dag_id_suffix = "buffer_transfer_latency"
   tolerance_percent = 3.0
   _monitoring_group_by_label = "buffer_size"
-  _tpu_info_table_name = "TPU Buffer Transfer Latency"
-  _tpu_info_group_by_key = "Buffer Size"
 
 
 class HostToDeviceTransferLatenciesStrategy(_BaseDistributionStrategy):
@@ -466,8 +405,6 @@ class HostToDeviceTransferLatenciesStrategy(_BaseDistributionStrategy):
   dag_id_suffix = "host_to_device_transfer_latency"
   tolerance_percent = 3.0
   _monitoring_group_by_label = "buffer_size"
-  _tpu_info_table_name = "TPU Host to Device Transfer Latency"
-  _tpu_info_group_by_key = "Buffer Size"
 
 
 class DeviceToHostTransferLatenciesStrategy(_BaseDistributionStrategy):
@@ -483,8 +420,6 @@ class DeviceToHostTransferLatenciesStrategy(_BaseDistributionStrategy):
   dag_id_suffix = "device_to_host_transfer_latency"
   tolerance_percent = 3.0
   _monitoring_group_by_label = "buffer_size"
-  _tpu_info_table_name = "TPU Device to Host Transfer Latency"
-  _tpu_info_group_by_key = "Buffer Size"
 
 
 class CollectiveEndToEndLatencyLatenciesStrategy(_BaseDistributionStrategy):
@@ -500,50 +435,27 @@ class CollectiveEndToEndLatencyLatenciesStrategy(_BaseDistributionStrategy):
   dag_id_suffix = "collective_e2e_latency"
   tolerance_percent = 3.0
   _monitoring_group_by_label = "collective_type"
-  _tpu_info_table_name = "TPU Collective End to End Latency"
-  _tpu_info_group_by_key = "Buffer Size"
 
-  def parse_from_tpu_info(
-      self, tpu_info_metric_output: list[tpu_info.Table]
-  ) -> list[float]:
-    parsed_values_by_buffer: dict[str, dict[float, float]] = {}
+  def parse_from_tpu_info(self, rows: tpu_info.MetricRows) -> list[float]:
+    # tpu-info reports no collective type (e.g., ALL_GATHER / ALL_REDUCE) for
+    # this metric, which prevents us from explicitly filtering and
+    # distinguishing the two different operations.
+    #
+    # As a temporary solution, we are fetching the values based on the
+    # transfer size (e.g., '16MB+') and the position of the row.
+    # TODO: b/454457878 - This logic must be updated to filter on the
+    # collective type as soon as tpu-info reports it, to ensure correctness.
+    rows_by_name = {
+        f"{row[self._tpu_info_group_by_key]}({i})": row
+        for i, row in enumerate(rows)
+        if row.get(self._tpu_info_group_by_key)
+    }
 
-    for metric_table in tpu_info_metric_output:
-      if metric_table.name == self._tpu_info_table_name:
-        for i, row_dict in enumerate(metric_table.body):
-          # The 'Collective Type' column (e.g., ALL_GATHER / ALL_REDUCE) is
-          # missing from the tpu-info output table. This prevents us from
-          # explicitly filtering and distinguishing the two different
-          # operations.
-          #
-          # As a temporary solution, we are fetching the values based on the
-          # 'Buffer Size' label (e.g., '16MB+').
-          # TODO: b/454457878 - This logic must be updated to filter on
-          # 'Collective Type' as soon as the tpu-info column is added to the
-          # table to ensure correctness.
-          buffer_size = row_dict.get(self._tpu_info_group_by_key)
-          if not buffer_size:
-            continue
-
-          buffer_size_name = buffer_size + "(" + str(i) + ")"
-          parsed_values_by_buffer[buffer_size_name] = {}
-          for p in self.percentiles_to_check:
-            value_str = row_dict.get(p.name, "")
-
-            match = re.search(r"([\d\.]+)", value_str)
-            if match:
-              parsed_values_by_buffer[buffer_size_name][p.name] = float(
-                  match.group(1)
-              )
-
-    tpu_info_data_values = []
-    for buffer_size_name in sorted(parsed_values_by_buffer.keys()):
-      for p in self.percentiles_to_check:
-        tpu_info_data_values.append(
-            parsed_values_by_buffer[buffer_size_name][p.name]
-        )
-
-    return tpu_info_data_values
+    return [
+        round(float(rows_by_name[name][p.name.lower()]), 2)
+        for name in sorted(rows_by_name.keys())
+        for p in self.percentiles_to_check
+    ]
 
 
 ALL_METRIC_STRATEGIES = [
