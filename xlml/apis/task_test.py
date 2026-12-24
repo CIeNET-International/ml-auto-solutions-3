@@ -330,6 +330,51 @@ class GclusterTaskTest(unittest.TestCase):
     self.assertIsInstance(xpk_task_obj, task.BaseRunnerTask)
     self.assertIsInstance(xpk_task_obj.runner_config, task.XpkRunnerConfig)
 
+  @mock.patch("xlml.utils.gcluster.run_workload")
+  def test_get_gke_maxtext_nightly_config_gcluster(self, mock_run_workload):
+    """Builds a GclusterTask that passes the multi-host topology to gcluster."""
+    mock_run_op = mock.MagicMock()
+    mock_run_workload.override.return_value = mock_run_op
+
+    gcluster_task_obj = gke_config.get_gke_maxtext_nightly_config(
+        time_out_in_min=60,
+        test_name="mxla-maxtext-nightly-gke",
+        docker_image="gcr.io/test/image:latest",
+        test_owner=test_owner.RISHABH_B,
+        cluster=GkeClusters.TPU_V6E_8_CLUSTER,
+        num_slices=2,
+        use_gcluster=True,
+        topology="2x4",
+    )
+    self.assertIsInstance(gcluster_task_obj, task.GclusterTask)
+    runner_cfg = gcluster_task_obj.runner_config
+    self.assertEqual(runner_cfg.topology, "2x4")
+    self.assertEqual(runner_cfg.queue, "multislice-queue")
+    self.assertEqual(runner_cfg.task_gcp_config.zone, "asia-south1")
+    self.assertEqual(runner_cfg.task_test_config.accelerator.name, "v6e-8")
+    self.assertEqual(runner_cfg.task_test_config.num_slices, 2)
+
+    runner = task.GclusterRunner(
+        configs=runner_cfg,
+        workload_id="test-nightly-wl",
+        gcs_path="gs://test-bucket/out",
+    )
+    with self.test_dag:
+      runner.launch_workload()
+    self.assertEqual(mock_run_op.call_args.kwargs.get("topology"), "2x4")
+
+  def test_get_gke_maxtext_nightly_config_xpk(self):
+    """Constructs an XpkTask when use_gcluster=False is defaulted."""
+    xpk_task_obj = gke_config.get_gke_maxtext_nightly_config(
+        time_out_in_min=60,
+        test_name="mxla-maxtext-nightly-gke",
+        docker_image="gcr.io/test/image:latest",
+        test_owner=test_owner.AIRFLOW,
+        cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2,
+    )
+    self.assertIsInstance(xpk_task_obj, task.XpkTask)
+    self.assertIsInstance(xpk_task_obj.runner_config, task.XpkRunnerConfig)
+
   def test_gcluster_task_run_structure(self):
     """Builds gcluster lifecycle tasks and verifies operator dependencies."""
     runner_cfg = task.GclusterRunnerConfig(

@@ -569,6 +569,7 @@ def get_gke_config_with_name_gen_and_quarantine(
   )
 
 
+@overload
 def get_gke_maxtext_nightly_config(
     time_out_in_min: int,
     test_name: str,
@@ -582,7 +583,54 @@ def get_gke_maxtext_nightly_config(
     dataset_project: str = Project.CLOUD_ML_AUTO_SOLUTIONS.value,
     composer_project: str = Project.CLOUD_ML_AUTO_SOLUTIONS.value,
     restart_on_exit_codes: Iterable[int] | None = None,
+    *,
+    use_gcluster: Literal[False] = False,
 ) -> task.XpkTask:
+  pass
+
+
+@overload
+def get_gke_maxtext_nightly_config(
+    time_out_in_min: int,
+    test_name: str,
+    docker_image: str,
+    test_owner: str,
+    cluster: GkeClusterConfig = GkeClusters.TPU_V4_8_MAXTEXT_CLUSTER,
+    num_slices: int = 1,
+    dataset_name: metric_config.DatasetOption = (
+        metric_config.DatasetOption.XLML_DATASET
+    ),
+    dataset_project: str = Project.CLOUD_ML_AUTO_SOLUTIONS.value,
+    composer_project: str = Project.CLOUD_ML_AUTO_SOLUTIONS.value,
+    restart_on_exit_codes: Iterable[int] | None = None,
+    *,
+    use_gcluster: Literal[True],
+    topology: str | None = None,
+) -> task.GclusterTask:
+  pass
+
+
+def get_gke_maxtext_nightly_config(
+    time_out_in_min: int,
+    test_name: str,
+    docker_image: str,
+    test_owner: str,
+    cluster: GkeClusterConfig = GkeClusters.TPU_V4_8_MAXTEXT_CLUSTER,
+    num_slices: int = 1,
+    dataset_name: metric_config.DatasetOption = (
+        metric_config.DatasetOption.XLML_DATASET
+    ),
+    dataset_project: str = Project.CLOUD_ML_AUTO_SOLUTIONS.value,
+    composer_project: str = Project.CLOUD_ML_AUTO_SOLUTIONS.value,
+    restart_on_exit_codes: Iterable[int] | None = None,
+    *,
+    use_gcluster: bool = False,
+    topology: str | None = None,
+) -> task.GclusterTask | task.XpkTask:
+  """Constructs the MaxText nightly task for Cluster Toolkit or XPK.
+
+  `topology` applies to Cluster Toolkit only; see `gcluster.run_workload`.
+  """
   job_gcp_config = gcp_config.GCPConfig(
       project_name=cluster.project,
       zone=cluster.zone,
@@ -632,7 +680,20 @@ def get_gke_maxtext_nightly_config(
       num_slices=num_slices,
       cluster_name=cluster.name,
       docker_image=docker_image,
+      namespace=cluster.namespace,
   )
+
+  if use_gcluster:
+    runner_config = task.GclusterRunnerConfig(
+        task_test_config=job_test_config,
+        task_gcp_config=job_gcp_config,
+        restart_on_exit_codes=restart_on_exit_codes,
+        queue=cluster.queue,
+        topology=topology,
+    )
+    return task.GclusterTask(
+        runner_config=runner_config,
+    )
 
   runner_config = task.XpkRunnerConfig(
       task_test_config=job_test_config,

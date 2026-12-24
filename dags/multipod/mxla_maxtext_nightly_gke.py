@@ -26,6 +26,14 @@ from dags.multipod.configs import gke_config
 
 # Run once a day at 5 pm UTC (1 am PST)
 SCHEDULED_TIME = "0 17 * * *" if composer_env.is_prod_env() else None
+# gcluster requests a `v6e-8` slice as one ct6e-standard-8t host, but
+# TPU_V6E_8_CLUSTER builds each v6e-8 slice from two ct6e-standard-4t hosts in
+# 2x4, the shape XPK uses for v6e-8 (so the XPK runs did not need this). This
+# topology makes gcluster request ct6e-standard-4t hosts in 2x4 instead. It is
+# not added to `_V6E_MULTI_HOST_TOPOLOGIES` in `xlml/utils/gcluster.py`: that
+# would also turn the single-host v6e-8 runs on other clusters, such as
+# bodaborg-v6e-nap, into multi-host ones.
+V6E_8_TOPOLOGY = "2x4"
 
 with models.DAG(
     dag_id="mxla_maxtext_nightly_gke",
@@ -52,7 +60,8 @@ with models.DAG(
 
   # v5p tests
   maxtext_nightly_1slice_v5p_8 = gke_config.get_gke_maxtext_nightly_config(
-      cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2,
+      cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2_REGIONAL,
+      use_gcluster=True,
       time_out_in_min=60,
       test_name=default_test_name,
       docker_image=jax_nightly_image.value,
@@ -61,7 +70,8 @@ with models.DAG(
 
   maxtext_nightly_2slice_v5p_8 = gke_config.get_gke_maxtext_nightly_config(
       num_slices=2,
-      cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2,
+      cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2_REGIONAL,
+      use_gcluster=True,
       time_out_in_min=60,
       test_name=default_test_name,
       docker_image=jax_nightly_image.value,
@@ -70,7 +80,8 @@ with models.DAG(
 
   maxtext_nightly_4slice_v5p_8 = gke_config.get_gke_maxtext_nightly_config(
       num_slices=4,
-      cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2,
+      cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2_REGIONAL,
+      use_gcluster=True,
       time_out_in_min=60,
       test_name=default_test_name,
       docker_image=jax_nightly_image.value,
@@ -79,7 +90,8 @@ with models.DAG(
 
   maxtext_nightly_8slice_v5p_8 = gke_config.get_gke_maxtext_nightly_config(
       num_slices=8,
-      cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2,
+      cluster=GkeClusters.TPU_V5P_8_CLUSTER_V2_REGIONAL,
+      use_gcluster=True,
       time_out_in_min=60,
       test_name=default_test_name,
       docker_image=jax_nightly_image.value,
@@ -89,6 +101,8 @@ with models.DAG(
   # v6e tests
   maxtext_nightly_1slice_v6e_8 = gke_config.get_gke_maxtext_nightly_config(
       cluster=GkeClusters.TPU_V6E_8_CLUSTER,
+      use_gcluster=True,
+      topology=V6E_8_TOPOLOGY,
       time_out_in_min=60,
       test_name=default_test_name,
       docker_image=jax_nightly_image.value,
@@ -98,6 +112,8 @@ with models.DAG(
   maxtext_nightly_2slice_v6e_8 = gke_config.get_gke_maxtext_nightly_config(
       num_slices=2,
       cluster=GkeClusters.TPU_V6E_8_CLUSTER,
+      use_gcluster=True,
+      topology=V6E_8_TOPOLOGY,
       time_out_in_min=60,
       test_name=default_test_name,
       docker_image=jax_nightly_image.value,
@@ -107,6 +123,8 @@ with models.DAG(
   maxtext_nightly_4slice_v6e_8 = gke_config.get_gke_maxtext_nightly_config(
       num_slices=4,
       cluster=GkeClusters.TPU_V6E_8_CLUSTER,
+      use_gcluster=True,
+      topology=V6E_8_TOPOLOGY,
       time_out_in_min=60,
       test_name=default_test_name,
       docker_image=jax_nightly_image.value,
@@ -116,6 +134,8 @@ with models.DAG(
   maxtext_nightly_8slice_v6e_8 = gke_config.get_gke_maxtext_nightly_config(
       num_slices=8,
       cluster=GkeClusters.TPU_V6E_8_CLUSTER,
+      use_gcluster=True,
+      topology=V6E_8_TOPOLOGY,
       time_out_in_min=60,
       test_name=default_test_name,
       docker_image=jax_nightly_image.value,

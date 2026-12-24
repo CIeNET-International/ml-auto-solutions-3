@@ -198,6 +198,7 @@ with models.DAG(
               "cluster": GkeClusters.CPU_M1_MEGAMEM_96_CLUSTER,
               "time_out_in_min": 240,
               "owner": test_owner.SHUNING_J,
+              "use_gcluster": True,
           },
           {
               "script_name": "tpu/llama4/2_test_llama4",
@@ -240,6 +241,7 @@ with models.DAG(
           docker_image=docker_image_config,
           test_owner=test_scripts_details_list[0]["owner"],
           cluster=test_scripts_details_list[0]["cluster"],
+          use_gcluster=test_scripts_details_list[0].get("use_gcluster", False),
       ).run(gcs_location=shared_gcs_location)
       script_name_tpu = test_scripts_details_list[1]["script_name"]
       cmd_tpu = (
