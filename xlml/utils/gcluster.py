@@ -31,6 +31,7 @@ DEFAULT_GCLUSTER_VERSION = "v1.105.0"
 # Multi-host v6e slices run only on ct6e-standard-4t hosts (ct6e-standard-8t is
 # single-host). gcluster cannot resolve the "v6e" shorthand in a cluster that
 # has node pools of both types, so request the machine type with the topology.
+# A v6e-8 slice can be either; `run_workload` takes `topology` for multi-host.
 _V6E_MULTI_HOST_TOPOLOGIES = {
     "v6e-16": "4x4",
     "v6e-32": "4x8",
@@ -254,6 +255,7 @@ def run_workload(
     queue: str = "default",
     gke_scheduler: str | None = GPU_TOPOLOGY_AWARE_SCHEDULER,
     apply_with_kubectl: bool = False,
+    topology: str | None = None,
     secret_env: dict[str, str] | None = None,
 ):
   """Run workload through Cluster Toolkit (gcluster) tool.
@@ -264,7 +266,15 @@ def run_workload(
   gcluster's cluster validation, which on a cluster with an older Kueue than
   gcluster supports offers to re-install Kueue, deleting every queued and
   suspended workload.
+
+  `topology` requests a multi-host v6e slice in that topology on
+  ct6e-standard-4t hosts, for a slice size that is otherwise requested as one
+  host: v6e-8 on a cluster whose v6e-8 node pools are two hosts in 2x4.
   """
+  if topology and not accelerator_type.startswith("v6e-"):
+    raise ValueError(
+        f"topology applies only to v6e slices, not to {accelerator_type}."
+    )
   composer.log_metadata_for_xlml_dashboard({
       "cluster_project": cluster_project,
       "zone": zone,
@@ -287,7 +297,7 @@ def run_workload(
     env.pop("KUBERNETES_SERVICE_PORT", None)
 
     gcluster_bin = _setup_gcluster(tmpdir, gcluster_version, env)
-    topology = _V6E_MULTI_HOST_TOPOLOGIES.get(accelerator_type)
+    topology = topology or _V6E_MULTI_HOST_TOPOLOGIES.get(accelerator_type)
     compute_type = (
         MachineVersion.CT6E_STAND_4T.value if topology else accelerator_type
     )

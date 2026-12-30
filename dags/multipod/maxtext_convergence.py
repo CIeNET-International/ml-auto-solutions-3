@@ -89,7 +89,8 @@ with models.DAG(
     timeout_in_min = 360 if test_name == "maxtext-convergence-grain" else 300
 
     test_task = gke_config.get_gke_config_with_name_gen_and_quarantine(
-        cluster=GkeClusters.TPU_V6E_256_MLPERF_CLUSTER,
+        cluster=GkeClusters.TPU_V6E_256_MLPERF_CLUSTER_REGIONAL,
+        use_gcluster=True,
         time_out_in_min=timeout_in_min,
         test_name=test_name,
         run_model_cmds=run_command,
