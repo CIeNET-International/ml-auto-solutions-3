@@ -210,7 +210,7 @@ def validate_chips(dashboard: dict[str, Any], expected_rows: int):
       devices_without_owner.append(device_id)
       continue
     pid = (process or {}).get("pid")
-    if not (isinstance(pid, int) and pid > 0):
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
       errors.append(
           f"Unexpected process pid of device {device_id}; expect: a positive"
           f" integer; got: {pid!r}"
